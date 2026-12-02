@@ -20,6 +20,19 @@ static std::mutex conn_mutex;
 // Bound it with a per-transaction statement_timeout (milliseconds, 0 disables).
 static int search_timeout_ms = 1000;
 
+// The planner tends to answer a search through the trigram index: collect
+// every candidate row, recheck the pattern on each and sort. That is fast for
+// a selective term but takes seconds for a common one such as "test", whose
+// candidates run into the tens of thousands, while walking created_at in
+// order would stop after a few rows. The opposite holds for a selective term,
+// so a REQ search first gets this long with the default plan and is retried
+// with bitmap scans disabled when it runs out (milliseconds, 0 disables).
+static int search_trigram_timeout_ms = 100;
+
+static bool is_query_cancelled(const pqxx::sql_error &e) {
+  return e.sqlstate() == "57014";
+}
+
 #define PARAM_TYPE_NUMBER (0)
 #define PARAM_TYPE_STRING (1)
 
@@ -277,17 +290,41 @@ static bool send_records(std::function<void(const nlohmann::json &)> sender,
       sql += " ORDER BY created_at DESC, id ASC LIMIT " + std::to_string(limit + 1);
     }
 
+    const bool has_search =
+        do_count ? count_has_search : !filter.search.empty();
+    // Only a REQ has a LIMIT that an ordered walk can stop at early.
+    const bool try_trigram_first = has_search && !do_count &&
+                                   search_trigram_timeout_ms > 0 &&
+                                   (search_timeout_ms == 0 ||
+                                    search_trigram_timeout_ms < search_timeout_ms);
+    auto run = [&](int timeout_ms, bool ordered_walk) {
+      pqxx::work txn(*conn);
+      if (timeout_ms > 0) {
+        txn.exec("SET LOCAL statement_timeout = " + std::to_string(timeout_ms));
+      }
+      if (ordered_walk) {
+        txn.exec("SET LOCAL enable_bitmapscan = off");
+      }
+      auto res = txn.exec(sql, params);
+      txn.commit();
+      return res;
+    };
+
     pqxx::result r;
     try {
-      pqxx::work txn(*conn);
-      const bool has_search =
-          do_count ? count_has_search : !filter.search.empty();
-      if (has_search && search_timeout_ms > 0) {
-        txn.exec("SET LOCAL statement_timeout = " +
-                 std::to_string(search_timeout_ms));
+      if (try_trigram_first) {
+        try {
+          r = run(search_trigram_timeout_ms, false);
+        } catch (const pqxx::sql_error &e) {
+          if (!is_query_cancelled(e)) {
+            throw;
+          }
+          console->debug("send_records: retrying search without bitmap scans");
+          r = run(search_timeout_ms, true);
+        }
+      } else {
+        r = run(has_search ? search_timeout_ms : 0, false);
       }
-      r = txn.exec(sql, params);
-      txn.commit();
     } catch (const std::exception &e) {
       console->warn("send_records: {}", e.what());
       return false;
@@ -445,11 +482,15 @@ static int delete_all_events_by_pubkey(const std::string &pubkey,
 static void storage_init(const std::string &dsn) {
   console->debug("initialize storage");
 
-  if (const char *v = std::getenv("SEARCH_TIMEOUT_MS")) {
-    try {
-      search_timeout_ms = std::max(0, std::stoi(v));
-    } catch (const std::exception &) {
-      console->warn("invalid SEARCH_TIMEOUT_MS: {}", v);
+  for (auto [name, value] : {std::pair{"SEARCH_TIMEOUT_MS", &search_timeout_ms},
+                              std::pair{"SEARCH_TRIGRAM_TIMEOUT_MS",
+                                        &search_trigram_timeout_ms}}) {
+    if (const char *v = std::getenv(name)) {
+      try {
+        *value = std::max(0, std::stoi(v));
+      } catch (const std::exception &) {
+        console->warn("invalid {}: {}", name, v);
+      }
     }
   }
 
