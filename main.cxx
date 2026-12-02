@@ -381,6 +381,18 @@ static bool make_filter(filter_t &filter, const nlohmann::json &data) {
   return true;
 }
 
+static void do_relay_close(WebSocket *ws, const nlohmann::json &data) {
+  std::string sub = data[1];
+  auto it = subscribers.begin();
+  while (it != subscribers.end()) {
+    if (it->sub == sub && it->ws == ws) {
+      it = subscribers.erase(it);
+    } else {
+      it++;
+    }
+  }
+}
+
 static void do_relay_req(WebSocket *ws, const nlohmann::json &data) {
   std::string sub = data[1];
 
@@ -437,15 +449,21 @@ static void do_relay_req(WebSocket *ws, const nlohmann::json &data) {
   subscribers.push_back(subscriber_t{sub, ws, filters});
 
   bool has_more = false;
-  storage_ctx.send_records(
-      [&](const nlohmann::json &_data) {
-        const auto &ej = _data[2];
-        if (!can_serve_gift_wrap(ws, ej["kind"].get<int>(), ej["tags"])) {
-          return;
-        }
-        relay_send(ws, _data);
-      },
-      sub, filters, false, &has_more);
+  if (!storage_ctx.send_records(
+          [&](const nlohmann::json &_data) {
+            const auto &ej = _data[2];
+            if (!can_serve_gift_wrap(ws, ej["kind"].get<int>(), ej["tags"])) {
+              return;
+            }
+            relay_send(ws, _data);
+          },
+          sub, filters, false, &has_more)) {
+    // The query failed or hit the search timeout: end the subscription
+    // instead of reporting a complete result set with EOSE.
+    do_relay_close(ws, data);
+    relay_closed(ws, sub, "error: query failed or timed out");
+    return;
+  }
   // NIP-67: hint whether all matching stored events have been sent.
   const auto reply = nlohmann::json::array(
       {"EOSE", sub, nlohmann::json::array({has_more ? "more" : "finish"})});
@@ -476,20 +494,10 @@ static void do_relay_count(WebSocket *ws, const nlohmann::json &data) {
     return;
   }
 
-  storage_ctx.send_records(
-      [&](const nlohmann::json &_data) { relay_send(ws, _data); }, sub, filters,
-      true, nullptr);
-}
-
-static void do_relay_close(WebSocket *ws, const nlohmann::json &data) {
-  std::string sub = data[1];
-  auto it = subscribers.begin();
-  while (it != subscribers.end()) {
-    if (it->sub == sub && it->ws == ws) {
-      it = subscribers.erase(it);
-    } else {
-      it++;
-    }
+  if (!storage_ctx.send_records(
+          [&](const nlohmann::json &_data) { relay_send(ws, _data); }, sub,
+          filters, true, nullptr)) {
+    relay_closed(ws, sub, "error: query failed or timed out");
   }
 }
 
