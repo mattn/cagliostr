@@ -14,6 +14,11 @@ static std::unique_ptr<pqxx::connection> conn;
 static std::string connection_dsn;
 static std::mutex conn_mutex;
 
+// NIP-50 search is a substring scan whose cost depends on the data, and the
+// query runs on the event-loop thread, so a slow one stalls every client.
+// Bound it with a per-transaction statement_timeout (milliseconds, 0 disables).
+static int search_timeout_ms = 1000;
+
 #define PARAM_TYPE_NUMBER (0)
 #define PARAM_TYPE_STRING (1)
 
@@ -266,9 +271,19 @@ static bool send_records(std::function<void(const nlohmann::json &)> sender,
       sql += " ORDER BY created_at DESC, id ASC LIMIT " + std::to_string(limit + 1);
     }
 
-    pqxx::work txn(*conn);
-    pqxx::result r = txn.exec(sql, params);
-    txn.commit();
+    pqxx::result r;
+    try {
+      pqxx::work txn(*conn);
+      if (!filter.search.empty() && search_timeout_ms > 0) {
+        txn.exec("SET LOCAL statement_timeout = " +
+                 std::to_string(search_timeout_ms));
+      }
+      r = txn.exec(sql, params);
+      txn.commit();
+    } catch (const std::exception &e) {
+      console->warn("send_records: {}", e.what());
+      return false;
+    }
 
     if (do_count) {
       count += r.one_field().as<int64_t>();
@@ -421,6 +436,14 @@ static int delete_all_events_by_pubkey(const std::string &pubkey,
 
 static void storage_init(const std::string &dsn) {
   console->debug("initialize storage");
+
+  if (const char *v = std::getenv("SEARCH_TIMEOUT_MS")) {
+    try {
+      search_timeout_ms = std::max(0, std::stoi(v));
+    } catch (const std::exception &) {
+      console->warn("invalid SEARCH_TIMEOUT_MS: {}", v);
+    }
+  }
 
   try {
     connection_dsn = dsn;
