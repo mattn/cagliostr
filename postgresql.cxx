@@ -1,4 +1,5 @@
 #include "cagliostr.hxx"
+#include <algorithm>
 #include <charconv>
 #include <iostream>
 #include <memory>
@@ -152,6 +153,11 @@ static bool send_records(std::function<void(const nlohmann::json &)> sender,
   if (has_more != nullptr) {
     *has_more = false;
   }
+  // COUNT ORs every filter into one statement run on the last iteration, so
+  // it needs the timeout when any filter searches, not just the last one.
+  const bool count_has_search =
+      do_count && std::any_of(filters.begin(), filters.end(),
+                              [](const filter_t &f) { return !f.search.empty(); });
   for (const auto &filter : filters) {
     std::string sql;
     if (do_count) {
@@ -274,7 +280,9 @@ static bool send_records(std::function<void(const nlohmann::json &)> sender,
     pqxx::result r;
     try {
       pqxx::work txn(*conn);
-      if (!filter.search.empty() && search_timeout_ms > 0) {
+      const bool has_search =
+          do_count ? count_has_search : !filter.search.empty();
+      if (has_search && search_timeout_ms > 0) {
         txn.exec("SET LOCAL statement_timeout = " +
                  std::to_string(search_timeout_ms));
       }
