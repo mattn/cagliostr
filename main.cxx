@@ -166,6 +166,14 @@ static void set_auth_pubkey(WebSocket *ws, const std::string &pubkey) {
   }
 }
 
+static std::string get_auth_pubkey(WebSocket *ws) {
+  auto *data = ws->getUserData();
+  if (data) {
+    return data->pubkey;
+  }
+  return "";
+}
+
 static bool check_auth_pubkey(WebSocket *ws, const std::string &pubkey) {
   auto *data = ws->getUserData();
   if (data) {
@@ -457,7 +465,7 @@ static void do_relay_req(WebSocket *ws, const nlohmann::json &data) {
             }
             relay_send(ws, _data);
           },
-          sub, filters, false, &has_more)) {
+          sub, filters, false, &has_more, get_auth_pubkey(ws))) {
     // The query failed or hit the search timeout: end the subscription
     // instead of reporting a complete result set with EOSE.
     do_relay_close(ws, data);
@@ -473,10 +481,15 @@ static void do_relay_req(WebSocket *ws, const nlohmann::json &data) {
 static void do_relay_count(WebSocket *ws, const nlohmann::json &data) {
   std::string sub = data[1];
   std::vector<filter_t> filters;
+  int max_filters = nip11["limitation"]["max_filters"];
   for (size_t i = 2; i < data.size(); i++) {
     if (!data[i].is_object()) {
       filters.clear();
       break;
+    }
+    if (filters.size() >= static_cast<size_t>(max_filters)) {
+      relay_closed(ws, sub, "error: too many filters");
+      return;
     }
     try {
       filter_t filter;
@@ -496,7 +509,7 @@ static void do_relay_count(WebSocket *ws, const nlohmann::json &data) {
 
   if (!storage_ctx.send_records(
           [&](const nlohmann::json &_data) { relay_send(ws, _data); }, sub,
-          filters, true, nullptr)) {
+          filters, true, nullptr, get_auth_pubkey(ws))) {
     relay_closed(ws, sub, "error: query failed or timed out");
   }
 }
@@ -725,11 +738,20 @@ static void do_relay_event(WebSocket *ws, const nlohmann::json &data) {
             auto evv = storage_ctx.get_event_by_id(tag[i]);
             if (evv) {
               if (evv->kind == 1059) {
-                std::vector<std::string> ptag = {"p", ev.pubkey};
-                auto r = storage_ctx.delete_record_by_id_and_kind_and_ptag(
-                    tag[i], 1059, ptag);
-                if (r <= 0) {
-                  delete_failed = true;
+                bool is_recipient = false;
+                for (const auto &t : evv->tags) {
+                  if (t.size() >= 2 && t[0] == "p" && t[1] == ev.pubkey) {
+                    is_recipient = true;
+                    break;
+                  }
+                }
+                if (is_recipient) {
+                  std::vector<std::string> ptag = {"p", ev.pubkey};
+                  auto r = storage_ctx.delete_record_by_id_and_kind_and_ptag(
+                      tag[i], 1059, ptag);
+                  if (r < 0) {
+                    delete_failed = true;
+                  }
                 }
               } else {
                 auto r = storage_ctx.delete_record_by_id_and_pubkey(tag[i],
