@@ -656,6 +656,13 @@ static void deliver_remote_event(const event_t &ev) {
   if (forget_local_event(ev.id)) {
     return;
   }
+  if (ev.kind == 22242) {
+    return;
+  }
+  if (!(20000 <= ev.kind && ev.kind < 30000) &&
+      has_expired_tags(ev.tags, std::time(nullptr))) {
+    return;
+  }
   deliver_event(ev);
 }
 
