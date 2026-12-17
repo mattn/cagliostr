@@ -918,10 +918,80 @@ static void test_parse_a_coordinate() {
       "parse_a_coordinate rejects a missing dtag separator");
   _ok(!parse_a_coordinate("abc:abcd:x", kind, pubkey, dtag),
       "parse_a_coordinate rejects a non-numeric kind");
+  _ok(!parse_a_coordinate("+30023:abcd:x", kind, pubkey, dtag),
+      "parse_a_coordinate rejects a signed kind");
+  _ok(!parse_a_coordinate("-1:abcd:x", kind, pubkey, dtag),
+      "parse_a_coordinate rejects a negative kind");
+  _ok(!parse_a_coordinate(" 30023:abcd:x", kind, pubkey, dtag),
+      "parse_a_coordinate rejects leading whitespace in kind");
+  _ok(!parse_a_coordinate("70000:abcd:x", kind, pubkey, dtag),
+      "parse_a_coordinate rejects out-of-range kind");
   _ok(!parse_a_coordinate("30023::x", kind, pubkey, dtag),
       "parse_a_coordinate rejects an empty pubkey");
   _ok(!parse_a_coordinate("", kind, pubkey, dtag),
       "parse_a_coordinate rejects an empty value");
+}
+
+static void test_parse_filter() {
+  {
+    filter_t f;
+    _ok(!parse_filter(f, nlohmann::json::parse(R"({"#p": "not-an-array"})"), 500),
+        "non-array tag filter value is rejected instead of matching all events");
+  }
+  {
+    filter_t f;
+    _ok(!parse_filter(f, nlohmann::json::parse(R"({"#": ["val"]})"), 500),
+        "empty tag name '#' is rejected");
+  }
+  {
+    filter_t f;
+    _ok(parse_filter(f, nlohmann::json::parse(R"({"limit": 4294967296})"), 500),
+        "large 64-bit limit does not wrap to zero");
+    _ok(f.limit == 500, "large 64-bit limit clamps to max_limit");
+  }
+  {
+    filter_t f;
+    _ok(!parse_filter(f, nlohmann::json::parse(R"({"limit": -1})"), 500),
+        "negative limit is rejected");
+  }
+  {
+    filter_t f;
+    _ok(!parse_filter(f, nlohmann::json::parse(R"({"kinds": [-1]})"), 500),
+        "negative kind in filter is rejected");
+  }
+  {
+    filter_t f;
+    _ok(!parse_filter(f, nlohmann::json::parse(R"({"kinds": [70000]})"), 500),
+        "kind above 65535 in filter is rejected");
+  }
+  {
+    filter_t f;
+    _ok(!parse_filter(f, nlohmann::json::parse(R"({"kinds": [4294967297]})"), 500),
+        "overflowing kind in filter is rejected");
+  }
+  {
+    filter_t f;
+    _ok(!parse_filter(f, nlohmann::json::parse(R"({"since": 18446744073709551615})"), 500),
+        "uint64 max since is rejected instead of wrapping negative");
+  }
+  {
+    filter_t f;
+    _ok(parse_filter(f, nlohmann::json::parse(R"({"#t": []})"), 500),
+        "empty tag filter list parses as match_nothing");
+    _ok(f.match_nothing, "empty tag filter list sets match_nothing");
+  }
+  {
+    filter_t f;
+    _ok(parse_filter(f, nlohmann::json::parse(
+                            R"({"ids": ["ABCD"], "kinds": [1], "#p": ["bob"], "limit": 10})"),
+                     500),
+        "valid filter parses successfully");
+    _ok(f.ids == std::vector<std::string>({"abcd"}), "filter ids are lowercased");
+    _ok(f.kinds == std::vector<int>({1}), "filter kinds are parsed");
+    _ok(f.limit == 10, "filter limit is parsed");
+  }
+  _ok(to_lower("Hello 日本語 WORLD") == "hello 日本語 world",
+      "to_lower safely handles non-ASCII UTF-8 bytes");
 }
 
 static void test_expiration_tags() {
@@ -1021,6 +1091,7 @@ int main() {
   subtest("test_cagliostr_delegation", test_cagliostr_delegation);
   subtest("test_count_leading_zero_bits", test_count_leading_zero_bits);
   subtest("test_parse_a_coordinate", test_parse_a_coordinate);
+  subtest("test_parse_filter", test_parse_filter);
   subtest("test_expiration_tags", test_expiration_tags);
   subtest("test_created_at_within_limits", test_created_at_within_limits);
   subtest("test_protected_and_relay_matching", test_protected_and_relay_matching);

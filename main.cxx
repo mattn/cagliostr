@@ -230,161 +230,11 @@ static inline void relay_closed(WebSocket *ws, const std::string &id,
   relay_send(ws, data);
 }
 
-static inline std::string to_lower(std::string s) {
-  std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
-    return static_cast<char>(std::tolower(c));
-  });
-  return s;
-}
-
-static bool is_hex(const std::string &s, size_t len) {
-  if (s.size() != len) {
-    return false;
-  }
-  for (const auto &c : s) {
-    if (!std::isxdigit(static_cast<unsigned char>(c))) {
-      return false;
-    }
-  }
-  return true;
-}
-
 static bool make_filter(filter_t &filter, const nlohmann::json &data) {
-  if (data.count("ids") > 0) {
-    if (!data["ids"].is_array()) {
-      console->warn("make_filter: ids must be array");
-      return false;
-    }
-    if (data["ids"].empty()) {
-      filter.match_nothing = true;
-    }
-    for (const auto &id : data["ids"]) {
-      if (!id.is_string()) {
-        console->warn("make_filter: ids elements must be string");
-        return false;
-      }
-      auto idstr = id.get<std::string>();
-      if (idstr.size() > 64 || idstr.empty()) {
-        console->warn("make_filter: ids element invalid length: {}", idstr);
-        return false;
-      }
-      if (idstr.size() == 64 && !is_hex(idstr, 64)) {
-        console->warn("make_filter: ids element invalid hex: {}", idstr);
-        return false;
-      }
-      for (const auto &c : idstr) {
-        if (!std::isxdigit(static_cast<unsigned char>(c))) {
-          console->warn("make_filter: ids element invalid hex: {}", idstr);
-          return false;
-        }
-      }
-      filter.ids.push_back(to_lower(idstr));
-    }
-  }
-  if (data.count("authors") > 0) {
-    if (!data["authors"].is_array()) {
-      console->warn("make_filter: authors must be array");
-      return false;
-    }
-    if (data["authors"].empty()) {
-      filter.match_nothing = true;
-    }
-    for (const auto &author : data["authors"]) {
-      if (!author.is_string()) {
-        console->warn("make_filter: authors elements must be string");
-        return false;
-      }
-      auto authorstr = author.get<std::string>();
-      if (authorstr.size() > 64 || authorstr.empty()) {
-        console->warn("make_filter: authors element invalid length: {}",
-                      authorstr);
-        return false;
-      }
-      if (authorstr.size() == 64 && !is_hex(authorstr, 64)) {
-        console->warn("make_filter: authors element invalid hex: {}",
-                      authorstr);
-        return false;
-      }
-      for (const auto &c : authorstr) {
-        if (!std::isxdigit(static_cast<unsigned char>(c))) {
-          console->warn("make_filter: authors element invalid hex: {}",
-                        authorstr);
-          return false;
-        }
-      }
-      filter.authors.push_back(to_lower(authorstr));
-    }
-  }
-  if (data.count("kinds") > 0) {
-    if (!data["kinds"].is_array()) {
-      console->warn("make_filter: kinds must be array");
-      return false;
-    }
-    if (data["kinds"].empty()) {
-      filter.match_nothing = true;
-    }
-    for (const auto &kind : data["kinds"]) {
-      if (!kind.is_number_integer()) {
-        console->warn("make_filter: kinds elements must be integer");
-        return false;
-      }
-      filter.kinds.push_back(kind.get<int>());
-    }
-  }
-  for (auto it = data.cbegin(); it != data.cend(); ++it) {
-    if (!it.key().empty() && it.key().front() == '#' && it.value().is_array()) {
-      if (it.value().empty()) {
-        filter.match_nothing = true;
-      }
-      std::vector<std::string> tag = {it.key().substr(1)};
-      for (const auto &v : it.value()) {
-        if (!v.is_string()) {
-          console->warn("make_filter: tag {} elements must be string",
-                        it.key());
-          return false;
-        }
-        tag.push_back(v.get<std::string>());
-      }
-      filter.tags.push_back(tag);
-    }
-  }
-  if (data.count("since") > 0) {
-    if (!data["since"].is_number_integer()) {
-      console->warn("make_filter: since must be integer");
-      return false;
-    }
-    filter.since = data["since"].get<long long>();
-  }
-  if (data.count("until") > 0) {
-    if (!data["until"].is_number_integer()) {
-      console->warn("make_filter: until must be integer");
-      return false;
-    }
-    filter.until = data["until"].get<long long>();
-  }
-  if (data.count("limit") > 0) {
-    if (!data["limit"].is_number_integer()) {
-      console->warn("make_filter: limit must be integer");
-      return false;
-    }
-    auto limit_val = data["limit"].get<int>();
-    int max_limit = nip11["limitation"]["max_limit"];
-    if (limit_val < 0) {
-      console->warn("make_filter: limit out of range: {}", limit_val);
-      return false;
-    }
-    if (limit_val > max_limit) {
-      console->debug("make_filter: limit out of range: {}", limit_val);
-      limit_val = max_limit;
-    }
-    filter.limit = limit_val;
-  }
-  if (data.count("search") > 0) {
-    if (!data["search"].is_string()) {
-      console->warn("make_filter: search must be string");
-      return false;
-    }
-    filter.search = data["search"].get<std::string>();
+  int max_limit = nip11["limitation"]["max_limit"];
+  if (!parse_filter(filter, data, max_limit)) {
+    console->warn("make_filter: invalid filter");
+    return false;
   }
   return true;
 }
@@ -422,7 +272,8 @@ static void do_relay_req(WebSocket *ws, const nlohmann::json &data) {
   int max_filters = nip11["limitation"]["max_filters"];
   for (size_t i = 2; i < data.size(); i++) {
     if (!data[i].is_object()) {
-      continue;
+      filters.clear();
+      break;
     }
     if (filters.size() >= static_cast<size_t>(max_filters)) {
       relay_closed(ws, sub, "error: too many filters");
@@ -431,12 +282,14 @@ static void do_relay_req(WebSocket *ws, const nlohmann::json &data) {
     try {
       filter_t filter;
       if (!make_filter(filter, data[i])) {
-        continue;
+        filters.clear();
+        break;
       }
-      filters.push_back(filter);
+      filters.push_back(std::move(filter));
     } catch (const std::exception &e) {
       console->warn("!! Exception in make_filter: {}", e.what());
-      throw;
+      filters.clear();
+      break;
     }
   }
   if (filters.empty()) {
@@ -497,9 +350,11 @@ static void do_relay_count(WebSocket *ws, const nlohmann::json &data) {
         filters.clear();
         break;
       }
-      filters.push_back(filter);
+      filters.push_back(std::move(filter));
     } catch (std::exception &e) {
       console->warn("!! {}", e.what());
+      filters.clear();
+      break;
     }
   }
   if (filters.empty()) {
@@ -583,13 +438,11 @@ static bool matched_filters(const std::vector<filter_t> &filters,
     }
     if (!filter.search.empty()) {
       auto found_search = true;
-      std::string content = ev.content;
-      std::transform(content.begin(), content.end(), content.begin(),
-                     ::tolower);
+      std::string content = to_lower(ev.content);
       std::istringstream iss(filter.search);
       std::string word;
       while (iss >> word) {
-        std::transform(word.begin(), word.end(), word.begin(), ::tolower);
+        word = to_lower(std::move(word));
         if (content.find(word) == std::string::npos) {
           found_search = false;
           break;
@@ -600,6 +453,7 @@ static bool matched_filters(const std::vector<filter_t> &filters,
       }
     }
     found = true;
+    break;
   }
   return found;
 }
@@ -669,6 +523,12 @@ static void deliver_remote_event(const event_t &ev) {
 static void do_relay_event(WebSocket *ws, const nlohmann::json &data) {
   try {
     const event_t ev = data[1];
+
+    // NIP-01: event kinds are integers between 0 and 65535.
+    if (ev.kind < 0 || ev.kind > 65535) {
+      relay_ok(ws, ev.id, false, "invalid: kind out of range");
+      return;
+    }
 
     // Validate event size limits
     int max_tags = nip11["limitation"]["max_event_tags"];
@@ -747,31 +607,30 @@ static void do_relay_event(WebSocket *ws, const nlohmann::json &data) {
       bool delete_failed = false;
       for (const auto &tag : ev.tags) {
         if (tag.size() >= 2 && tag[0] == "e") {
-          for (size_t i = 1; i < tag.size(); i++) {
-            auto evv = storage_ctx.get_event_by_id(tag[i]);
-            if (evv) {
-              if (evv->kind == 1059) {
-                bool is_recipient = false;
-                for (const auto &t : evv->tags) {
-                  if (t.size() >= 2 && t[0] == "p" && t[1] == ev.pubkey) {
-                    is_recipient = true;
-                    break;
-                  }
+          const auto &target_id = tag[1];
+          auto evv = storage_ctx.get_event_by_id(target_id);
+          if (evv) {
+            if (evv->kind == 1059) {
+              bool is_recipient = false;
+              for (const auto &t : evv->tags) {
+                if (t.size() >= 2 && t[0] == "p" && t[1] == ev.pubkey) {
+                  is_recipient = true;
+                  break;
                 }
-                if (is_recipient) {
-                  std::vector<std::string> ptag = {"p", ev.pubkey};
-                  auto r = storage_ctx.delete_record_by_id_and_kind_and_ptag(
-                      tag[i], 1059, ptag);
-                  if (r < 0) {
-                    delete_failed = true;
-                  }
-                }
-              } else {
-                auto r = storage_ctx.delete_record_by_id_and_pubkey(tag[i],
-                                                                    ev.pubkey);
-                if (r <= 0) {
+              }
+              if (is_recipient) {
+                std::vector<std::string> ptag = {"p", ev.pubkey};
+                auto r = storage_ctx.delete_record_by_id_and_kind_and_ptag(
+                    target_id, 1059, ptag);
+                if (r < 0) {
                   delete_failed = true;
                 }
+              }
+            } else {
+              auto r = storage_ctx.delete_record_by_id_and_pubkey(target_id,
+                                                                  ev.pubkey);
+              if (r <= 0) {
+                delete_failed = true;
               }
             }
           }
@@ -780,10 +639,14 @@ static void do_relay_event(WebSocket *ws, const nlohmann::json &data) {
           int kind = 0;
           std::string pubkey, dtag;
           if (parse_a_coordinate(tag[1], kind, pubkey, dtag) &&
-              pubkey == ev.pubkey) {
+              30000 <= kind && kind < 40000 && pubkey == ev.pubkey) {
             std::vector<std::string> dtag_pair = {"d", dtag};
+            const std::time_t cutoff =
+                ev.created_at < std::numeric_limits<std::time_t>::max()
+                    ? ev.created_at + 1
+                    : std::numeric_limits<std::time_t>::max();
             auto r = storage_ctx.delete_record_by_kind_and_pubkey_and_dtag(
-                kind, ev.pubkey, dtag_pair, ev.created_at + 1);
+                kind, ev.pubkey, dtag_pair, cutoff);
             if (r < 0) {
               delete_failed = true;
             }
@@ -865,12 +728,19 @@ static void do_relay_event(WebSocket *ws, const nlohmann::json &data) {
     broadcast_event(ev);
   } catch (std::exception &e) {
     console->warn("!! {}", e.what());
+    relay_notice(ws, "error: invalid event");
   }
 }
 
 static void do_relay_auth(WebSocket *ws, const nlohmann::json &data) {
   try {
     const event_t ev = data[1];
+
+    // NIP-01: event kinds are integers between 0 and 65535.
+    if (ev.kind < 0 || ev.kind > 65535) {
+      relay_ok(ws, ev.id, false, "invalid: kind out of range");
+      return;
+    }
 
     // Enforce event size limits before running SHA-256 and signature checks.
     int max_tags = nip11["limitation"]["max_event_tags"];
@@ -936,6 +806,7 @@ static void do_relay_auth(WebSocket *ws, const nlohmann::json &data) {
     relay_send(ws, reply);
   } catch (std::exception &e) {
     console->warn("!! {}", e.what());
+    relay_notice(ws, "error: invalid auth event");
   }
 }
 
@@ -1058,10 +929,17 @@ static void ws_message_handler(WebSocket *ws, std::string_view message,
       return;
     }
 
-    // Validate subscription ID length
-    if ((method == "REQ" || method == "COUNT" || method == "CLOSE") &&
-        payload[1].is_string()) {
+    // Validate subscription ID type and length
+    if (method == "REQ" || method == "COUNT" || method == "CLOSE") {
+      if (!payload[1].is_string()) {
+        relay_notice(ws, "error: invalid subscription id");
+        return;
+      }
       auto sub_id = payload[1].get<std::string>();
+      if (sub_id.empty()) {
+        relay_notice(ws, "error: invalid subscription id");
+        return;
+      }
       int max_subid = nip11["limitation"]["max_subid_length"];
       if (sub_id.size() > static_cast<size_t>(max_subid)) {
         relay_notice(ws, "error: subscription id too long");
