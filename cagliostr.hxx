@@ -3,6 +3,7 @@
 
 #include <string>
 #include <charconv>
+#include <limits>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -64,6 +65,7 @@ void storage_context_init_sqlite3(storage_context_t &);
 void storage_context_init_postgresql(storage_context_t &);
 
 bool check_event(const event_t &);
+bool check_delegation_conditions(const event_t &, const std::string &);
 
 // Redis pub/sub notifier used to propagate accepted events between relay
 // instances. When notifier_init() has not been called every function is a
@@ -136,13 +138,53 @@ inline bool parse_a_coordinate(const std::string &coordinate, int &kind,
 inline bool created_at_within_limits(std::time_t created_at, std::time_t now,
                                      std::time_t lower_limit,
                                      std::time_t upper_limit) {
-  if (lower_limit > 0 && created_at < now - lower_limit) {
-    return false;
+  if (lower_limit > 0) {
+    if (now >= std::numeric_limits<std::time_t>::min() + lower_limit &&
+        created_at < now - lower_limit) {
+      return false;
+    }
   }
-  if (upper_limit > 0 && created_at > now + upper_limit) {
-    return false;
+  if (upper_limit > 0) {
+    if (now <= std::numeric_limits<std::time_t>::max() - upper_limit &&
+        created_at > now + upper_limit) {
+      return false;
+    }
   }
   return true;
+}
+
+// NIP-70: an event with a "-" tag (regardless of trailing elements) requires
+// NIP-42 authentication as the event's author.
+inline bool
+is_protected_event(const std::vector<std::vector<std::string>> &tags) {
+  for (const auto &tag : tags) {
+    if (!tag.empty() && tag[0] == "-") {
+      return true;
+    }
+  }
+  return false;
+}
+
+inline std::string normalize_relay_url(std::string url) {
+  while (!url.empty() && url.back() == '/') {
+    url.pop_back();
+  }
+  return url;
+}
+
+// Match a relay tag value against the configured service URL. An empty
+// service_url never matches a relay tag value (only "ALL_RELAYS" when allowed).
+inline bool matches_relay_tag(const std::string &tag_value,
+                              const std::string &service_url,
+                              bool allow_all_relays = false) {
+  if (allow_all_relays && tag_value == "ALL_RELAYS") {
+    return true;
+  }
+  const auto expected = normalize_relay_url(service_url);
+  if (expected.empty()) {
+    return false;
+  }
+  return normalize_relay_url(tag_value) == expected;
 }
 
 // NIP-01: the identifier of an addressable event is the value of its first

@@ -9,12 +9,20 @@
 #include <secp256k1.h>
 #include <secp256k1_schnorrsig.h>
 
-static inline int hex_value(char c) {
+static inline int hex_value_lower(char c) {
   if (c >= '0' && c <= '9') {
     return c - '0';
   }
   if (c >= 'a' && c <= 'f') {
     return c - 'a' + 10;
+  }
+  return -1;
+}
+
+static inline int hex_value(char c) {
+  auto v = hex_value_lower(c);
+  if (v >= 0) {
+    return v;
   }
   if (c >= 'A' && c <= 'F') {
     return c - 'A' + 10;
@@ -22,6 +30,7 @@ static inline int hex_value(char c) {
   return -1;
 }
 
+// NIP-01 requires lowercase hex for pubkey and sig fields.
 static inline std::vector<uint8_t> hex2bytes(const std::string &hex) {
   std::vector<uint8_t> bytes;
   if (hex.size() % 2 != 0) {
@@ -29,8 +38,8 @@ static inline std::vector<uint8_t> hex2bytes(const std::string &hex) {
   }
   bytes.reserve(hex.size() / 2);
   for (size_t i = 0; i + 1 < hex.size(); i += 2) {
-    auto hi = hex_value(hex[i]);
-    auto lo = hex_value(hex[i + 1]);
+    auto hi = hex_value_lower(hex[i]);
+    auto lo = hex_value_lower(hex[i + 1]);
     if (hi < 0 || lo < 0) {
       return {};
     }
@@ -74,49 +83,91 @@ static bool signature_verify(const std::vector<uint8_t> &bytes_sig,
                                      &pub);
 }
 
+static bool parse_non_negative_int64(const std::string &s, int64_t &out) {
+  if (s.empty()) {
+    return false;
+  }
+  for (unsigned char c : s) {
+    if (c < '0' || c > '9') {
+      return false;
+    }
+  }
+  const auto *first = s.data();
+  const auto *last = first + s.size();
+  auto [ptr, ec] = std::from_chars(first, last, out);
+  return ec == std::errc() && ptr == last && out >= 0;
+}
+
+bool check_delegation_conditions(const event_t &ev,
+                                 const std::string &conditions) {
+  if (conditions.empty()) {
+    return true;
+  }
+  // NIP-26: conditions are AND-combined, except that multiple conditions
+  // on the same field enumerate the permitted values (e.g. "kind=0&kind=1"
+  // permits kind 0 or 1). Unknown or malformed conditions fail closed.
+  bool has_kind_condition = false;
+  bool kind_matched = false;
+  size_t start = 0;
+  while (true) {
+    auto amp = conditions.find('&', start);
+    std::string condition = (amp == std::string::npos)
+                                ? conditions.substr(start)
+                                : conditions.substr(start, amp - start);
+    if (condition.empty()) {
+      return false;
+    }
+
+    auto op_pos = condition.find_first_of("=<>");
+    if (op_pos == std::string::npos) {
+      return false;
+    }
+
+    auto key = condition.substr(0, op_pos);
+    auto op = condition[op_pos];
+    auto value = condition.substr(op_pos + 1);
+
+    if (key == "kind" && op == '=') {
+      int64_t allowed_kind = 0;
+      if (!parse_non_negative_int64(value, allowed_kind) ||
+          allowed_kind > std::numeric_limits<int>::max()) {
+        return false;
+      }
+      has_kind_condition = true;
+      if (ev.kind == static_cast<int>(allowed_kind)) {
+        kind_matched = true;
+      }
+    } else if (key == "created_at" && (op == '<' || op == '>')) {
+      int64_t timestamp = 0;
+      if (!parse_non_negative_int64(value, timestamp)) {
+        return false;
+      }
+      if (op == '<' && ev.created_at >= timestamp) {
+        return false;
+      } else if (op == '>' && ev.created_at <= timestamp) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+
+    if (amp == std::string::npos) {
+      break;
+    }
+    start = amp + 1;
+  }
+  if (has_kind_condition && !kind_matched) {
+    return false;
+  }
+  return true;
+}
+
 static bool check_delegation(const event_t &ev,
                              const std::string &delegator_pubkey,
                              const std::string &conditions,
                              const std::string &delegation_sig) {
-  if (!conditions.empty()) {
-    // NIP-26: conditions are AND-combined, except that multiple conditions
-    // on the same field enumerate the permitted values (e.g. "kind=0&kind=1"
-    // permits kind 0 or 1).
-    bool has_kind_condition = false;
-    bool kind_matched = false;
-    std::istringstream iss(conditions);
-    std::string condition;
-    while (std::getline(iss, condition, '&')) {
-      auto op_pos = condition.find_first_of("=<>");
-      if (op_pos == std::string::npos)
-        continue;
-
-      auto key = condition.substr(0, op_pos);
-      auto op = condition[op_pos];
-      auto value = condition.substr(op_pos + 1);
-
-      if (key == "kind" && op == '=') {
-        has_kind_condition = true;
-        if (std::to_string(ev.kind) == value) {
-          kind_matched = true;
-        }
-      } else if (key == "created_at" && (op == '<' || op == '>')) {
-        long long timestamp = 0;
-        try {
-          timestamp = std::stoll(value);
-        } catch (const std::exception &) {
-          return false;
-        }
-        if (op == '<' && ev.created_at >= timestamp) {
-          return false;
-        } else if (op == '>' && ev.created_at <= timestamp) {
-          return false;
-        }
-      }
-    }
-    if (has_kind_condition && !kind_matched) {
-      return false;
-    }
+  if (!check_delegation_conditions(ev, conditions)) {
+    return false;
   }
 
   std::string delegation_str;

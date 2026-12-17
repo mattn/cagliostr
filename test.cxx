@@ -825,6 +825,14 @@ static void test_cagliostr_sign() {
   ev.sig = valid_sig.substr(0, 127);
   _ok(!check_event(ev), "truncated signature is rejected");
   ev.sig = valid_sig;
+  for (auto& c : ev.sig) {
+    if (c >= 'a' && c <= 'f') {
+      c = static_cast<char>(c - 'a' + 'A');
+      break;
+    }
+  }
+  _ok(!check_event(ev), "uppercase hex in signature is rejected");
+  ev.sig = valid_sig;
 
 
   ev.sig = "757a1864233031b013eef28b4e47e16bfe15055e5488735f869270f4488875aad56399fc2b28468617470698b586ddeff5261e7dc386178817d2ce0d6ea36302";
@@ -860,6 +868,25 @@ static void test_cagliostr_delegation() {
       R"({"kind":1,"id":"77e03e4feca354da5980a3a9262910d2f5c8d15caf344e20c47c29e43905bcc5","pubkey":"477318cfb5427b9cfc66a9fa376150c1ddbc62115ae27cef72417eb959691396","created_at":1675000000,"tags":[["delegation","8e0d3d3eb2881ec137a11debe736a9086715a8c8beeeda615780064d68bc25dd","kind=1&kind=6&kind=7&created_at>1674834236&created_at<1677426236","11111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111"]],"content":"delegated hello","sig":"b7bf28cd563d94a4a04a1b834f04a201689d0e24b629df817571feb75a4df7433832e01b1874d2fd810fba3a461ee5cbf9aacee7f01cc137a3e07cf1b8f04fee"})");
   _ok(!check_event(ev),
       "delegated event should fail: delegation token is invalid");
+
+  // Unknown or malformed NIP-26 conditions must fail closed.
+  auto cond_ev = make_event("cond", "pub", 1675000000, 1, {}, "");
+  _ok(check_delegation_conditions(cond_ev, "kind=1&created_at>1674000000&created_at<1676000000"),
+      "valid delegation conditions pass");
+  _ok(!check_delegation_conditions(cond_ev, "kind=1&unknown=foo"),
+      "unknown delegation condition key fails closed");
+  _ok(!check_delegation_conditions(cond_ev, "kind=1&malformed"),
+      "operatorless delegation condition fails closed");
+  _ok(!check_delegation_conditions(cond_ev, "kind>0"),
+      "invalid operator on kind fails closed");
+  _ok(!check_delegation_conditions(cond_ev, "created_at=1675000000"),
+      "invalid operator on created_at fails closed");
+  _ok(!check_delegation_conditions(cond_ev, "created_at<1676000000junk"),
+      "trailing junk on timestamp fails closed");
+  _ok(!check_delegation_conditions(cond_ev, "kind=1&"),
+      "trailing ampersand fails closed");
+  _ok(!check_delegation_conditions(cond_ev, "kind=1&&created_at>0"),
+      "empty condition segment fails closed");
 }
 
 static void test_count_leading_zero_bits() {
@@ -929,6 +956,41 @@ static void test_created_at_within_limits() {
       "created_at_within_limits accepts the lower boundary");
   _ok(!created_at_within_limits(now - 3601, now, 3600, 900),
       "created_at_within_limits rejects beyond the lower limit");
+  _ok(!created_at_within_limits(std::numeric_limits<std::time_t>::min(), now,
+                                600, 600),
+      "created_at_within_limits safely rejects time_t::min without overflow");
+  _ok(!created_at_within_limits(std::numeric_limits<std::time_t>::max(), now,
+                                600, 600),
+      "created_at_within_limits safely rejects time_t::max without overflow");
+}
+
+static void test_protected_and_relay_matching() {
+  _ok(!is_protected_event({}), "empty tags are not protected");
+  _ok(!is_protected_event({{"p", "abc"}}), "regular tags are not protected");
+  _ok(is_protected_event({{"-"}}), "bare '-' tag marks event protected");
+  _ok(is_protected_event({{"-", ""}}),
+      "'-' tag with empty trailing element still marks event protected");
+  _ok(is_protected_event({{"-", "extra"}}),
+      "'-' tag with extra element still marks event protected");
+
+  _ok(!matches_relay_tag("", "", false),
+      "empty service_url never matches empty relay tag in AUTH");
+  _ok(!matches_relay_tag("/", "", false),
+      "empty service_url never matches slash relay tag in AUTH");
+  _ok(!matches_relay_tag("", "", true),
+      "empty service_url never matches empty relay tag in Vanish");
+  _ok(!matches_relay_tag("/", "", true),
+      "empty service_url never matches slash relay tag in Vanish");
+  _ok(matches_relay_tag("ALL_RELAYS", "", true),
+      "ALL_RELAYS matches in Vanish even when service_url is empty");
+  _ok(!matches_relay_tag("ALL_RELAYS", "wss://relay.example.com", false),
+      "ALL_RELAYS does not match in AUTH");
+  _ok(matches_relay_tag("wss://relay.example.com/", "wss://relay.example.com",
+                        false),
+      "trailing slashes are normalized on relay tag");
+  _ok(matches_relay_tag("wss://relay.example.com", "wss://relay.example.com/",
+                        false),
+      "trailing slashes are normalized on service_url");
 }
 
 int main() {
@@ -961,6 +1023,7 @@ int main() {
   subtest("test_parse_a_coordinate", test_parse_a_coordinate);
   subtest("test_expiration_tags", test_expiration_tags);
   subtest("test_created_at_within_limits", test_created_at_within_limits);
+  subtest("test_protected_and_relay_matching", test_protected_and_relay_matching);
   subtest("test_sql_injection_protection", test_sql_injection_protection);
   return done_testing();
 }
