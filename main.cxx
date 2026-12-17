@@ -721,19 +721,25 @@ static void do_relay_event(WebSocket *ws, const nlohmann::json &data) {
       }
     }
 
-    for (const auto &tag : ev.tags) {
-      if (tag.size() == 1 && tag[0] == "-") {
-        if (!check_auth_pubkey(ws, ev.pubkey)) {
-          auto *data = ws->getUserData();
-          if (data) {
-            nlohmann::json auth = {"AUTH", data->challenge};
-            relay_send(ws, auth);
-          }
-          const auto reply = nlohmann::json::array(
-              {"OK", ev.id, false, "auth-required: authentication required"});
-          relay_send(ws, reply);
-          return;
+    // NIP-42: kind 22242 authentication events must never be stored or
+    // broadcast via EVENT messages.
+    if (ev.kind == 22242) {
+      relay_ok(ws, ev.id, false,
+               "invalid: kind 22242 is only allowed in AUTH");
+      return;
+    }
+
+    if (is_protected_event(ev.tags)) {
+      if (!check_auth_pubkey(ws, ev.pubkey)) {
+        auto *data = ws->getUserData();
+        if (data) {
+          nlohmann::json auth = {"AUTH", data->challenge};
+          relay_send(ws, auth);
         }
+        const auto reply = nlohmann::json::array(
+            {"OK", ev.id, false, "auth-required: authentication required"});
+        relay_send(ws, reply);
+        return;
       }
     }
 
@@ -799,20 +805,7 @@ static void do_relay_event(WebSocket *ws, const nlohmann::json &data) {
       bool should_process = false;
       for (const auto &tag : ev.tags) {
         if (tag.size() >= 2 && tag[0] == "relay") {
-          if (tag[1] == "ALL_RELAYS" || tag[1] == service_url) {
-            should_process = true;
-            break;
-          }
-          // Check if the relay URL matches (with or without trailing slash)
-          std::string relay_url = tag[1];
-          std::string service_url_copy = service_url;
-          while (!relay_url.empty() && relay_url.back() == '/') {
-            relay_url.pop_back();
-          }
-          while (!service_url_copy.empty() && service_url_copy.back() == '/') {
-            service_url_copy.pop_back();
-          }
-          if (relay_url == service_url_copy) {
+          if (matches_relay_tag(tag[1], service_url, true)) {
             should_process = true;
             break;
           }
@@ -878,6 +871,19 @@ static void do_relay_event(WebSocket *ws, const nlohmann::json &data) {
 static void do_relay_auth(WebSocket *ws, const nlohmann::json &data) {
   try {
     const event_t ev = data[1];
+
+    // Enforce event size limits before running SHA-256 and signature checks.
+    int max_tags = nip11["limitation"]["max_event_tags"];
+    int max_content = nip11["limitation"]["max_content_length"];
+    if (ev.tags.size() > static_cast<size_t>(max_tags)) {
+      relay_ok(ws, ev.id, false, "invalid: too many tags");
+      return;
+    }
+    if (ev.content.size() > static_cast<size_t>(max_content)) {
+      relay_ok(ws, ev.id, false, "invalid: content too large");
+      return;
+    }
+
     if (!check_event(ev)) {
       relay_ok(ws, ev.id, false, "invalid: event id or signature is invalid");
       return;
@@ -892,8 +898,7 @@ static void do_relay_auth(WebSocket *ws, const nlohmann::json &data) {
     // NIP-42: created_at must be close (within ~10 minutes) to the current
     // time to prevent replay of a previously observed AUTH event.
     const std::time_t now = std::time(nullptr);
-    if (std::llabs(static_cast<long long>(now) -
-                   static_cast<long long>(ev.created_at)) > 600) {
+    if (!created_at_within_limits(ev.created_at, now, 600, 600)) {
       relay_ok(ws, ev.id, false,
                "invalid: auth event created_at is out of range");
       return;
@@ -904,10 +909,6 @@ static void do_relay_auth(WebSocket *ws, const nlohmann::json &data) {
     // matching challenge, allowing a replayed AUTH event to authenticate.
     // Normalize the configured service URL the same way as the relay tag so a
     // trailing slash on either side does not cause a spurious mismatch.
-    std::string expected_relay = service_url;
-    while (!expected_relay.empty() && expected_relay.back() == '/')
-      expected_relay.pop_back();
-
     const auto cc = get_challenge(ws);
     bool challenge_matched = false;
     bool relay_matched = false;
@@ -918,10 +919,7 @@ static void do_relay_auth(WebSocket *ws, const nlohmann::json &data) {
         if (!cc.empty() && tag[1] == cc)
           challenge_matched = true;
       } else if (tag[0] == "relay") {
-        auto s = tag[1];
-        while (!s.empty() && s.back() == '/')
-          s.pop_back();
-        if (s == expected_relay)
+        if (matches_relay_tag(tag[1], service_url, false))
           relay_matched = true;
       }
     }
@@ -941,8 +939,8 @@ static void do_relay_auth(WebSocket *ws, const nlohmann::json &data) {
   }
 }
 
-static std::string generate_random_hex_16() {
-  uint8_t buf[8] = {0};
+static std::string generate_random_hex_32() {
+  uint8_t buf[16] = {0};
 
 #ifdef _WIN32
   NTSTATUS st =
@@ -969,13 +967,13 @@ static std::string generate_random_hex_16() {
       buf[i] = static_cast<uint8_t>(rd() & 0xFF);
   }
 
-  uint64_t v = 0;
-  for (size_t i = 0; i < sizeof(buf); ++i)
-    v = (v << 8) | buf[i];
-  std::ostringstream oss;
-  oss << std::hex << std::nouppercase << std::setw(16) << std::setfill('0')
-      << v;
-  return oss.str();
+  static constexpr char digits[] = "0123456789abcdef";
+  std::string out(sizeof(buf) * 2, '\0');
+  for (size_t i = 0; i < sizeof(buf); ++i) {
+    out[i * 2] = digits[buf[i] >> 4];
+    out[i * 2 + 1] = digits[buf[i] & 0x0f];
+  }
+  return out;
 }
 
 static std::string env(const char *name, const char *default_value) {
@@ -1025,7 +1023,7 @@ static void ws_open_handler(WebSocket *ws) {
   if (data->ip.empty()) {
     data->ip = std::string(ws->getRemoteAddressAsText());
   }
-  data->challenge = generate_random_hex_16();
+  data->challenge = generate_random_hex_32();
   data->pubkey = "";
 
   // NIP-42: clients need a challenge from the relay before they can
