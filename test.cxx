@@ -449,6 +449,88 @@ static void test_tag_filter_matching() {
   storage_ctx.deinit();
 }
 
+static void test_replaceable_and_addressable_events() {
+  auto storage_ctx = init_test_storage();
+  const std::string owner = "owner-replace";
+
+  // Replaceable events (kind 0): reject older and tie-losing events, replace
+  // older or tie-losing existing events atomically.
+  auto r_init = make_event("rep-bbbb", owner, 1700000200, 0, {}, "v1");
+  auto r_older = make_event("rep-aaaa", owner, 1700000100, 0, {}, "older");
+  auto r_tie_lose = make_event("rep-cccc", owner, 1700000200, 0, {}, "tie-lose");
+  auto r_tie_win = make_event("rep-aaaa-tie", owner, 1700000200, 0, {}, "tie-win");
+  auto r_newer = make_event("rep-zzzz", owner, 1700000300, 0, {}, "newer");
+
+  _ok(storage_ctx.replace_record(r_init, false) == 1,
+      "initial replaceable event is inserted");
+  _ok(storage_ctx.replace_record(r_older, false) == 0,
+      "older replaceable event is rejected");
+  _ok(!storage_ctx.get_event_by_id(r_older.id).has_value(),
+      "rejected older replaceable event is not stored");
+  _ok(storage_ctx.replace_record(r_tie_lose, false) == 0,
+      "same-timestamp higher-id replaceable event is rejected");
+  _ok(storage_ctx.replace_record(r_init, false) == 0,
+      "duplicate replaceable event is rejected");
+  _ok(storage_ctx.replace_record(r_tie_win, false) == 1,
+      "same-timestamp lower-id replaceable event replaces existing");
+  _ok(!storage_ctx.get_event_by_id(r_init.id).has_value(),
+      "replaced tie-losing event is removed");
+  _ok(storage_ctx.get_event_by_id(r_tie_win.id).has_value(),
+      "tie-winning event is stored");
+  _ok(storage_ctx.replace_record(r_newer, false) == 1,
+      "newer replaceable event replaces existing");
+  _ok(!storage_ctx.get_event_by_id(r_tie_win.id).has_value(),
+      "previous replaceable event is removed");
+  _ok(storage_ctx.get_event_by_id(r_newer.id).has_value(),
+      "newest replaceable event is stored");
+
+  // Addressable events (kind 30023): absent d tag, ["d"], and ["d", ""] share
+  // the empty d-tag slot; only the first d tag identifies the slot.
+  auto a_no_d = make_event("addr-nod", owner, 1700000100, 30023, {}, "no-d");
+  auto a_empty_d_old =
+      make_event("addr-empty-old", owner, 1700000050, 30023, {{"d", ""}}, "old");
+  auto a_bare_d = make_event("addr-bare", owner, 1700000200, 30023, {{"d"}}, "bare");
+  auto a_empty_d =
+      make_event("addr-empty", owner, 1700000300, 30023, {{"d", ""}}, "empty");
+
+  _ok(storage_ctx.replace_record(a_no_d, true) == 1,
+      "addressable event without d tag is inserted");
+  _ok(storage_ctx.replace_record(a_empty_d_old, true) == 0,
+      "older empty-d addressable event is rejected against omitted-d event");
+  _ok(storage_ctx.replace_record(a_bare_d, true) == 1,
+      "newer bare [\"d\"] event replaces omitted-d event");
+  _ok(!storage_ctx.get_event_by_id(a_no_d.id).has_value(),
+      "omitted-d event was replaced by bare d event");
+  _ok(storage_ctx.replace_record(a_empty_d, true) == 1,
+      "newer [\"d\", \"\"] event replaces bare d event");
+  _ok(!storage_ctx.get_event_by_id(a_bare_d.id).has_value(),
+      "bare d event was replaced by empty-d event");
+
+  auto a_second = make_event("addr-second", owner, 1700000100, 30023,
+                             {{"d", "second"}}, "second article");
+  auto a_multi_d = make_event("addr-multi", owner, 1700000200, 30023,
+                              {{"d", "first"}, {"d", "second"}}, "multi d");
+  _ok(storage_ctx.replace_record(a_second, true) == 1,
+      "insert separate addressable slot 'second'");
+  _ok(storage_ctx.replace_record(a_multi_d, true) == 1,
+      "insert addressable event with multiple d tags");
+  _ok(storage_ctx.get_event_by_id(a_second.id).has_value(),
+      "secondary d tag does not delete another slot");
+
+  // NIP-09 deletion by empty d tag must match omitted-d addressable events too.
+  _ok(storage_ctx.delete_record_by_kind_and_pubkey_and_dtag(
+          30023, owner, {"d", ""}, 1700000400) == 1,
+      "delete empty-d addressable event");
+  _ok(!storage_ctx.get_event_by_id(a_empty_d.id).has_value(),
+      "empty-d addressable event deleted");
+  _ok(storage_ctx.insert_record(a_no_d), "reinsert omitted-d event");
+  _ok(storage_ctx.delete_record_by_kind_and_pubkey_and_dtag(
+          30023, owner, {"d", ""}, 1700000400) == 1,
+      "delete omitted-d addressable event via empty d coordinate");
+
+  storage_ctx.deinit();
+}
+
 static void test_expired_event_pagination() {
   auto storage_ctx = init_test_storage();
   auto now = std::time(nullptr);
@@ -865,6 +947,8 @@ int main() {
   subtest("test_match_nothing_filters", test_match_nothing_filters);
   subtest("test_tag_filter_matching", test_tag_filter_matching);
   subtest("test_send_records_filters", test_send_records_filters);
+  subtest("test_replaceable_and_addressable_events",
+          test_replaceable_and_addressable_events);
   subtest("test_expired_event_pagination", test_expired_event_pagination);
   subtest("test_gift_wrap_privacy", test_gift_wrap_privacy);
   subtest("test_delete_record_by_id_and_kind_and_ptag",

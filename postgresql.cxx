@@ -139,6 +139,72 @@ static bool insert_record(const event_t &ev) {
   }
 }
 
+static int replace_record(const event_t &ev, bool is_addressable) {
+  try {
+    if (!ensure_connection()) {
+      return -1;
+    }
+    const std::string dtag = is_addressable ? extract_d_tag(ev.tags) : "";
+    nlohmann::json jtags = nlohmann::json::array();
+    for (const auto &tag : ev.tags) {
+      jtags.push_back(nlohmann::json(tag));
+    }
+    std::string tags_str = jtags.dump();
+
+    pqxx::work txn(*conn);
+    pqxx::result existing =
+        is_addressable
+            ? txn.exec(
+                  R"(SELECT 1 FROM event WHERE kind = $1 AND pubkey = $2
+                     AND (created_at > $3 OR (created_at = $3 AND id <= $4))
+                     AND COALESCE((SELECT tag->>1
+                                   FROM jsonb_array_elements(event.tags) WITH ORDINALITY AS t(tag, ord)
+                                   WHERE tag->>0 = 'd'
+                                   ORDER BY ord
+                                   LIMIT 1), '') = $5
+                     LIMIT 1)",
+                  pqxx::params{ev.kind, ev.pubkey, ev.created_at, ev.id, dtag})
+            : txn.exec(
+                  R"(SELECT 1 FROM event WHERE kind = $1 AND pubkey = $2
+                     AND (created_at > $3 OR (created_at = $3 AND id <= $4))
+                     LIMIT 1)",
+                  pqxx::params{ev.kind, ev.pubkey, ev.created_at, ev.id});
+    if (!existing.empty()) {
+      return 0;
+    }
+
+    if (is_addressable) {
+      txn.exec(
+          R"(DELETE FROM event WHERE kind = $1 AND pubkey = $2
+             AND (created_at < $3 OR (created_at = $3 AND id > $4))
+             AND COALESCE((SELECT tag->>1
+                           FROM jsonb_array_elements(event.tags) WITH ORDINALITY AS t(tag, ord)
+                           WHERE tag->>0 = 'd'
+                           ORDER BY ord
+                           LIMIT 1), '') = $5)",
+          pqxx::params{ev.kind, ev.pubkey, ev.created_at, ev.id, dtag});
+    } else {
+      txn.exec(
+          R"(DELETE FROM event WHERE kind = $1 AND pubkey = $2
+             AND (created_at < $3 OR (created_at = $3 AND id > $4)))",
+          pqxx::params{ev.kind, ev.pubkey, ev.created_at, ev.id});
+    }
+
+    pqxx::result ins = txn.exec(
+        R"(INSERT INTO event (
+             id, pubkey, created_at, kind, tags, content, sig)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           ON CONFLICT (id) DO NOTHING)",
+        pqxx::params{ev.id, ev.pubkey, ev.created_at, ev.kind, tags_str,
+                     ev.content, ev.sig});
+    txn.commit();
+    return ins.affected_rows() > 0 ? 1 : 0;
+  } catch (const std::exception &e) {
+    console->error("{}", e.what());
+    return -1;
+  }
+}
+
 static std::string make_placeholders(size_t n, int &pno) {
   std::string placeholders;
   for (size_t i = 0; i < n; ++i) {
@@ -482,8 +548,11 @@ static int delete_record_by_kind_and_pubkey_and_dtag(
     pqxx::work txn(*conn);
     auto result = txn.exec(
         R"(DELETE FROM event WHERE kind = $1 AND pubkey = $2 AND created_at < $3
-           AND EXISTS (SELECT 1 FROM jsonb_array_elements(event.tags) AS tag
-                       WHERE tag->>0 = $4 AND tag->>1 = $5))",
+           AND COALESCE((SELECT tag->>1
+                         FROM jsonb_array_elements(event.tags) WITH ORDINALITY AS t(tag, ord)
+                         WHERE tag->>0 = $4
+                         ORDER BY ord
+                         LIMIT 1), '') = $5)",
         pqxx::params{kind, pubkey, created_at, tag[0], tag[1]});
     auto affected = result.affected_rows();
     txn.commit();
@@ -616,6 +685,7 @@ void storage_context_init_postgresql(storage_context_t &ctx) {
   ctx.deinit = storage_deinit;
   ctx.get_event_by_id = get_event_by_id;
   ctx.insert_record = insert_record;
+  ctx.replace_record = replace_record;
   ctx.delete_record_by_id_and_pubkey = delete_record_by_id_and_pubkey;
   ctx.delete_record_by_kind_and_pubkey = delete_record_by_kind_and_pubkey;
   ctx.delete_record_by_kind_and_pubkey_and_dtag =
