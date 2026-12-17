@@ -1,9 +1,11 @@
 #ifndef _CAGLIOSTR_H_
 #define _CAGLIOSTR_H_
 
-#include <string>
+#include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <limits>
+#include <string>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -81,6 +83,22 @@ bool notifier_publish(const event_t &);
 // NIP-13: count the number of leading zero bits in a hex-encoded event id.
 int count_leading_zero_bits(const std::string &);
 
+inline bool json_to_int64(const nlohmann::json &j, int64_t &out) {
+  if (j.is_number_unsigned()) {
+    const auto u = j.get<uint64_t>();
+    if (u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      return false;
+    }
+    out = static_cast<int64_t>(u);
+    return true;
+  }
+  if (j.is_number_integer()) {
+    out = j.get<int64_t>();
+    return true;
+  }
+  return false;
+}
+
 inline void to_json(nlohmann::json &j, const event_t &e) {
   j = nlohmann::json{
       {"id", e.id},           {"pubkey", e.pubkey},
@@ -91,13 +109,150 @@ inline void to_json(nlohmann::json &j, const event_t &e) {
 }
 
 inline void from_json(const nlohmann::json &j, event_t &e) {
+  if (!j.is_object()) {
+    throw std::invalid_argument("event must be an object");
+  }
   j.at("id").get_to(e.id);
   j.at("pubkey").get_to(e.pubkey);
   j.at("content").get_to(e.content);
-  j.at("created_at").get_to(e.created_at);
-  j.at("kind").get_to(e.kind);
+  int64_t created_at = 0;
+  if (!json_to_int64(j.at("created_at"), created_at)) {
+    throw std::invalid_argument("invalid created_at");
+  }
+  e.created_at = static_cast<std::time_t>(created_at);
+  int64_t kind = 0;
+  if (!json_to_int64(j.at("kind"), kind) || kind < 0 || kind > 65535) {
+    throw std::invalid_argument("invalid kind");
+  }
+  e.kind = static_cast<int>(kind);
   j.at("tags").get_to(e.tags);
   j.at("sig").get_to(e.sig);
+}
+
+inline std::string to_lower(std::string s) {
+  std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  return s;
+}
+
+inline bool parse_filter(filter_t &filter, const nlohmann::json &data,
+                         int max_limit, size_t max_list_items = 2000) {
+  if (!data.is_object()) {
+    return false;
+  }
+  if (data.count("ids") > 0) {
+    if (!data["ids"].is_array() || data["ids"].size() > max_list_items) {
+      return false;
+    }
+    if (data["ids"].empty()) {
+      filter.match_nothing = true;
+    }
+    for (const auto &id : data["ids"]) {
+      if (!id.is_string()) {
+        return false;
+      }
+      auto idstr = id.get<std::string>();
+      if (idstr.size() > 64 || idstr.empty()) {
+        return false;
+      }
+      for (const auto &c : idstr) {
+        if (!std::isxdigit(static_cast<unsigned char>(c))) {
+          return false;
+        }
+      }
+      filter.ids.push_back(to_lower(idstr));
+    }
+  }
+  if (data.count("authors") > 0) {
+    if (!data["authors"].is_array() ||
+        data["authors"].size() > max_list_items) {
+      return false;
+    }
+    if (data["authors"].empty()) {
+      filter.match_nothing = true;
+    }
+    for (const auto &author : data["authors"]) {
+      if (!author.is_string()) {
+        return false;
+      }
+      auto authorstr = author.get<std::string>();
+      if (authorstr.size() > 64 || authorstr.empty()) {
+        return false;
+      }
+      for (const auto &c : authorstr) {
+        if (!std::isxdigit(static_cast<unsigned char>(c))) {
+          return false;
+        }
+      }
+      filter.authors.push_back(to_lower(authorstr));
+    }
+  }
+  if (data.count("kinds") > 0) {
+    if (!data["kinds"].is_array() || data["kinds"].size() > max_list_items) {
+      return false;
+    }
+    if (data["kinds"].empty()) {
+      filter.match_nothing = true;
+    }
+    for (const auto &kind : data["kinds"]) {
+      int64_t val = 0;
+      if (!json_to_int64(kind, val) || val < 0 || val > 65535) {
+        return false;
+      }
+      filter.kinds.push_back(static_cast<int>(val));
+    }
+  }
+  for (auto it = data.cbegin(); it != data.cend(); ++it) {
+    if (!it.key().empty() && it.key().front() == '#') {
+      if (it.key().size() < 2 || !it.value().is_array() ||
+          it.value().size() > max_list_items) {
+        return false;
+      }
+      if (it.value().empty()) {
+        filter.match_nothing = true;
+      }
+      std::vector<std::string> tag = {it.key().substr(1)};
+      for (const auto &v : it.value()) {
+        if (!v.is_string()) {
+          return false;
+        }
+        tag.push_back(v.get<std::string>());
+      }
+      filter.tags.push_back(std::move(tag));
+    }
+  }
+  if (data.count("since") > 0) {
+    int64_t val = 0;
+    if (!json_to_int64(data["since"], val)) {
+      return false;
+    }
+    filter.since = static_cast<std::time_t>(val);
+  }
+  if (data.count("until") > 0) {
+    int64_t val = 0;
+    if (!json_to_int64(data["until"], val)) {
+      return false;
+    }
+    filter.until = static_cast<std::time_t>(val);
+  }
+  if (data.count("limit") > 0) {
+    int64_t limit_val = 0;
+    if (!json_to_int64(data["limit"], limit_val) || limit_val < 0) {
+      return false;
+    }
+    if (limit_val > max_limit) {
+      limit_val = max_limit;
+    }
+    filter.limit = static_cast<int>(limit_val);
+  }
+  if (data.count("search") > 0) {
+    if (!data["search"].is_string()) {
+      return false;
+    }
+    filter.search = data["search"].get<std::string>();
+  }
+  return true;
 }
 
 // NIP-09: parse an addressable event coordinate ("kind:pubkey:dtag") from an
@@ -116,15 +271,20 @@ inline bool parse_a_coordinate(const std::string &coordinate, int &kind,
   if (kind_str.empty()) {
     return false;
   }
-  try {
-    size_t pos = 0;
-    kind = std::stoi(kind_str, &pos);
-    if (pos != kind_str.size()) {
+  for (unsigned char c : kind_str) {
+    if (c < '0' || c > '9') {
       return false;
     }
-  } catch (const std::exception &) {
+  }
+  int parsed_kind = 0;
+  const auto *kfirst = kind_str.data();
+  const auto *klast = kfirst + kind_str.size();
+  auto [ptr, ec] = std::from_chars(kfirst, klast, parsed_kind);
+  if (ec != std::errc() || ptr != klast || parsed_kind < 0 ||
+      parsed_kind > 65535) {
     return false;
   }
+  kind = parsed_kind;
   pubkey = coordinate.substr(first + 1, second - first - 1);
   dtag = coordinate.substr(second + 1);
   if (pubkey.empty()) {
