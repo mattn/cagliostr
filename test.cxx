@@ -449,6 +449,87 @@ static void test_tag_filter_matching() {
   storage_ctx.deinit();
 }
 
+static void test_expired_event_pagination() {
+  auto storage_ctx = init_test_storage();
+  auto now = std::time(nullptr);
+  auto past = std::to_string(now - 60);
+
+  auto exp_newest = make_event("exp-1", "mixed", 1700000500, 1,
+                               {{"expiration", past}}, "expired 1");
+  auto exp_second = make_event("exp-2", "mixed", 1700000400, 1,
+                               {{"expiration", past}}, "expired 2");
+  auto valid_1 = make_event("valid-1", "mixed", 1700000300, 1, {}, "valid 1");
+  auto valid_2 = make_event("valid-2", "mixed", 1700000200, 1, {}, "valid 2");
+  auto exp_oldest = make_event("exp-3", "mixed", 1700000100, 1,
+                               {{"expiration", past}}, "expired 3");
+  auto only_exp = make_event("only-exp", "only-expired", 1700000600, 1,
+                             {{"expiration", past}}, "only expired");
+
+  for (const auto& ev :
+       {exp_newest, exp_second, valid_1, valid_2, exp_oldest, only_exp}) {
+    _ok(storage_ctx.insert_record(ev), "insert expiration pagination fixture");
+  }
+
+  std::vector<std::string> ids;
+  auto sender = [&](const nlohmann::json& r) { ids.push_back(r[2]["id"]); };
+
+  // limit=1 must skip leading expired rows and still return valid-1 + has_more.
+  {
+    filter_t f;
+    f.authors = {"mixed"};
+    f.limit = 1;
+    bool has_more = false;
+    ids.clear();
+    _ok(storage_ctx.send_records(sender, "exp-lim1", {f}, false, &has_more, ""),
+        "query limit=1 with leading expired rows");
+    _ok(ids == std::vector<std::string>({"valid-1"}),
+        "limit=1 skips expired rows to return the first valid event");
+    _ok(has_more, "limit=1 reports has_more when another valid event follows");
+  }
+
+  // limit=2 must return both valid rows and report finish despite trailing expired row.
+  {
+    filter_t f;
+    f.authors = {"mixed"};
+    f.limit = 2;
+    bool has_more = true;
+    ids.clear();
+    _ok(storage_ctx.send_records(sender, "exp-lim2", {f}, false, &has_more, ""),
+        "query limit=2 with trailing expired row");
+    _ok(ids == std::vector<std::string>({"valid-1", "valid-2"}),
+        "limit=2 returns all valid events past expired rows");
+    _ok(!has_more, "trailing expired row does not set has_more");
+  }
+
+  // limit=0 with only expired rows must report finish.
+  {
+    filter_t f;
+    f.authors = {"only-expired"};
+    f.limit = 0;
+    bool has_more = true;
+    ids.clear();
+    _ok(storage_ctx.send_records(sender, "exp-lim0-none", {f}, false, &has_more, ""),
+        "query limit=0 over expired-only rows");
+    _ok(ids.empty(), "limit=0 returns no rows");
+    _ok(!has_more, "limit=0 reports finish when only expired rows exist");
+  }
+
+  // limit=0 with leading expired rows followed by valid rows must report more.
+  {
+    filter_t f;
+    f.authors = {"mixed"};
+    f.limit = 0;
+    bool has_more = false;
+    ids.clear();
+    _ok(storage_ctx.send_records(sender, "exp-lim0-some", {f}, false, &has_more, ""),
+        "query limit=0 over mixed rows");
+    _ok(ids.empty(), "limit=0 returns no rows for mixed set");
+    _ok(has_more, "limit=0 scans past expired rows and reports more");
+  }
+
+  storage_ctx.deinit();
+}
+
 static void test_gift_wrap_privacy() {
   auto storage_ctx = init_test_storage();
   auto pub_note = make_event("public-1", "author-1", 1700000100, 1, {}, "hello");
@@ -784,6 +865,7 @@ int main() {
   subtest("test_match_nothing_filters", test_match_nothing_filters);
   subtest("test_tag_filter_matching", test_tag_filter_matching);
   subtest("test_send_records_filters", test_send_records_filters);
+  subtest("test_expired_event_pagination", test_expired_event_pagination);
   subtest("test_gift_wrap_privacy", test_gift_wrap_privacy);
   subtest("test_delete_record_by_id_and_kind_and_ptag",
           test_delete_record_by_id_and_kind_and_ptag);

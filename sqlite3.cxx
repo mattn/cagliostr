@@ -227,39 +227,27 @@ static bool send_records(std::function<void(const nlohmann::json &)> sender,
         continue;
       }
       sql = "SELECT COUNT(*) FROM event WHERE (" + join(count_conditions, ") OR (") + ")";
-    } else if (!conditions.empty()) {
-      sql += " WHERE " + join(conditions, " AND ");
-    }
-    if (!do_count) {
-      sql += " ORDER BY created_at DESC, id ASC LIMIT ?";
-    }
 
-    sqlite3_stmt *stmt = nullptr;
-    auto ret =
-        sqlite3_prepare_v2(conn, sql.data(), (int)sql.size(), &stmt, nullptr);
-    if (ret != SQLITE_OK) {
-      console->error("{}", sqlite3_errmsg(conn));
-      return false;
-    }
-
-    for (decltype(params.size()) i = 0; i < params.size(); i++) {
-      switch (params.at(i).t) {
-      case PARAM_TYPE_NUMBER:
-        sqlite3_bind_int(stmt, i + 1, params.at(i).n);
-        break;
-      case PARAM_TYPE_STRING:
-        sqlite3_bind_text(stmt, i + 1, params.at(i).s.data(),
-                          (int)params.at(i).s.size(), SQLITE_TRANSIENT);
-        break;
+      sqlite3_stmt *stmt = nullptr;
+      auto ret =
+          sqlite3_prepare_v2(conn, sql.data(), (int)sql.size(), &stmt, nullptr);
+      if (ret != SQLITE_OK) {
+        console->error("{}", sqlite3_errmsg(conn));
+        return false;
       }
-    }
 
-    if (!do_count) {
-      // Fetch one extra row so we can tell whether more matching events exist
-      // beyond the requested limit (NIP-67 EOSE completeness hint).
-      sqlite3_bind_int(stmt, params.size() + 1, limit + 1);
-    }
-    if (do_count) {
+      for (decltype(params.size()) i = 0; i < params.size(); i++) {
+        switch (params.at(i).t) {
+        case PARAM_TYPE_NUMBER:
+          sqlite3_bind_int(stmt, i + 1, params.at(i).n);
+          break;
+        case PARAM_TYPE_STRING:
+          sqlite3_bind_text(stmt, i + 1, params.at(i).s.data(),
+                            (int)params.at(i).s.size(), SQLITE_TRANSIENT);
+          break;
+        }
+      }
+
       ret = sqlite3_step(stmt);
       if (ret != SQLITE_ROW) {
         console->error("{}", sqlite3_errmsg(conn));
@@ -269,49 +257,115 @@ static bool send_records(std::function<void(const nlohmann::json &)> sender,
       count += sqlite3_column_int64(stmt, 0);
       sqlite3_finalize(stmt);
     } else {
-      auto fetched = 0;
-      while (true) {
-        ret = sqlite3_step(stmt);
-        if (ret == SQLITE_DONE) {
-          break;
+      const auto now = std::time(nullptr);
+      auto valid_seen = 0;
+      bool has_cursor = false;
+      std::time_t cursor_created_at = 0;
+      std::string cursor_id;
+      bool done = false;
+      // Fetch one extra row so we can tell whether more matching events exist
+      // beyond the requested limit (NIP-67 EOSE completeness hint). If expired
+      // rows are skipped, continue scanning past the last row seen.
+      int batch_limit = limit + 1;
+      while (!done) {
+        std::string batch_sql = sql;
+        auto batch_conditions = conditions;
+        if (has_cursor) {
+          batch_conditions.push_back(
+              "(created_at < ? OR (created_at = ? AND id > ?))");
         }
-        if (ret != SQLITE_ROW) {
+        if (!batch_conditions.empty()) {
+          batch_sql += " WHERE " + join(batch_conditions, " AND ");
+        }
+        batch_sql += " ORDER BY created_at DESC, id ASC LIMIT ?";
+
+        sqlite3_stmt *stmt = nullptr;
+        auto ret = sqlite3_prepare_v2(conn, batch_sql.data(),
+                                      (int)batch_sql.size(), &stmt, nullptr);
+        if (ret != SQLITE_OK) {
           console->error("{}", sqlite3_errmsg(conn));
-          sqlite3_finalize(stmt);
           return false;
         }
-        if (++fetched > limit) {
-          // The extra row proves more matching events remain on the relay.
-          if (has_more != nullptr) {
-            *has_more = true;
+
+        int bind_idx = 1;
+        for (decltype(params.size()) i = 0; i < params.size(); i++) {
+          switch (params.at(i).t) {
+          case PARAM_TYPE_NUMBER:
+            sqlite3_bind_int(stmt, bind_idx++, params.at(i).n);
+            break;
+          case PARAM_TYPE_STRING:
+            sqlite3_bind_text(stmt, bind_idx++, params.at(i).s.data(),
+                              (int)params.at(i).s.size(), SQLITE_TRANSIENT);
+            break;
           }
+        }
+        if (has_cursor) {
+          sqlite3_bind_int64(stmt, bind_idx++, cursor_created_at);
+          sqlite3_bind_int64(stmt, bind_idx++, cursor_created_at);
+          sqlite3_bind_text(stmt, bind_idx++, cursor_id.data(),
+                            (int)cursor_id.size(), SQLITE_TRANSIENT);
+        }
+        sqlite3_bind_int(stmt, bind_idx++, batch_limit);
+
+        int rows_in_batch = 0;
+        while (true) {
+          ret = sqlite3_step(stmt);
+          if (ret == SQLITE_DONE) {
+            break;
+          }
+          if (ret != SQLITE_ROW) {
+            console->error("{}", sqlite3_errmsg(conn));
+            sqlite3_finalize(stmt);
+            return false;
+          }
+          rows_in_batch++;
+          std::string row_id((char *)sqlite3_column_text(stmt, 0));
+          std::time_t row_created_at = sqlite3_column_int64(stmt, 2);
+          cursor_created_at = row_created_at;
+          cursor_id = row_id;
+          has_cursor = true;
+
+          const unsigned char *j = sqlite3_column_text(stmt, 4);
+          auto tags_json = nlohmann::json::parse(j);
+          if (tags_json.is_array() && !tags_json.empty()) {
+            std::vector<std::vector<std::string>> tags;
+            tags_json.get_to(tags);
+            if (has_expired_tags(tags, now)) {
+              continue;
+            }
+          }
+
+          if (++valid_seen > limit) {
+            // The extra non-expired row proves more matching events remain.
+            if (has_more != nullptr) {
+              *has_more = true;
+            }
+            done = true;
+            break;
+          }
+
+          nlohmann::json ej;
+          ej["id"] = row_id;
+          ej["pubkey"] = (char *)sqlite3_column_text(stmt, 1);
+          ej["created_at"] = row_created_at;
+          ej["kind"] = sqlite3_column_int(stmt, 3);
+          ej["tags"] = std::move(tags_json);
+          ej["content"] = std::string(
+              reinterpret_cast<const char *>(sqlite3_column_text(stmt, 5)),
+              sqlite3_column_bytes(stmt, 5));
+          ej["sig"] = (char *)sqlite3_column_text(stmt, 6);
+
+          nlohmann::json reply = {"EVENT", sub, ej};
+          if (sent_ids.insert(row_id).second) {
+            sender(reply);
+          }
+        }
+        sqlite3_finalize(stmt);
+        if (rows_in_batch < batch_limit) {
           break;
         }
-        nlohmann::json ej;
-        ej["id"] = (char *)sqlite3_column_text(stmt, 0);
-        ej["pubkey"] = (char *)sqlite3_column_text(stmt, 1);
-        ej["created_at"] = sqlite3_column_int64(stmt, 2);
-        ej["kind"] = sqlite3_column_int(stmt, 3);
-        const unsigned char *j = sqlite3_column_text(stmt, 4);
-        ej["tags"] = nlohmann::json::parse(j);
-        ej["content"] = std::string(reinterpret_cast<const char *>(sqlite3_column_text(stmt, 5)),
-                                    sqlite3_column_bytes(stmt, 5));
-        ej["sig"] = (char *)sqlite3_column_text(stmt, 6);
-
-        if (ej["tags"].is_array() && ej["tags"].size() > 0) {
-          std::vector<std::vector<std::string>> tags;
-          ej["tags"].get_to(tags);
-          if (has_expired_tags(tags, std::time(nullptr))) {
-            continue;
-          }
-        }
-
-        nlohmann::json reply = {"EVENT", sub, ej};
-        if (sent_ids.insert(ej["id"].get<std::string>()).second) {
-          sender(reply);
-        }
+        batch_limit = std::min(501, std::max((limit - valid_seen) + 1, 16));
       }
-      sqlite3_finalize(stmt);
     }
   }
 

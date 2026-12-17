@@ -286,21 +286,6 @@ static bool send_records(std::function<void(const nlohmann::json &)> sender,
                              R"( ESCAPE '\')");
       }
     }
-    if (do_count) {
-      count_conditions.push_back(conditions.empty() ? "1=1" : join(conditions, " AND "));
-      if (count_conditions.size() != filters.size()) {
-        continue;
-      }
-      sql = "SELECT COUNT(*) FROM event WHERE (" + join(count_conditions, ") OR (") + ")";
-    } else if (!conditions.empty()) {
-      sql += " WHERE " + join(conditions, " AND ");
-    }
-    if (!do_count) {
-      // Fetch one extra row so we can tell whether more matching events exist
-      // beyond the requested limit (NIP-67 EOSE completeness hint).
-      sql += " ORDER BY created_at DESC, id ASC LIMIT " + std::to_string(limit + 1);
-    }
-
     const bool has_search =
         do_count ? count_has_search : !filter.search.empty();
     // Only a REQ has a LIMIT that an ordered walk can stop at early.
@@ -308,73 +293,134 @@ static bool send_records(std::function<void(const nlohmann::json &)> sender,
                                    search_trigram_timeout_ms > 0 &&
                                    (search_timeout_ms == 0 ||
                                     search_trigram_timeout_ms < search_timeout_ms);
-    auto run = [&](int timeout_ms, bool ordered_walk) {
-      pqxx::work txn(*conn);
-      if (timeout_ms > 0) {
-        txn.exec("SET LOCAL statement_timeout = " + std::to_string(timeout_ms));
+    auto run_query = [&](const std::string &qsql, const pqxx::params &qparams,
+                         pqxx::result &out) -> bool {
+      auto run = [&](int timeout_ms, bool ordered_walk) {
+        pqxx::work txn(*conn);
+        if (timeout_ms > 0) {
+          txn.exec("SET LOCAL statement_timeout = " + std::to_string(timeout_ms));
+        }
+        if (ordered_walk) {
+          txn.exec("SET LOCAL enable_bitmapscan = off");
+        }
+        auto res = txn.exec(qsql, qparams);
+        txn.commit();
+        return res;
+      };
+      try {
+        if (try_trigram_first) {
+          try {
+            out = run(search_trigram_timeout_ms, false);
+          } catch (const pqxx::sql_error &e) {
+            if (!is_query_cancelled(e)) {
+              throw;
+            }
+            console->debug("send_records: retrying search without bitmap scans");
+            out = run(search_timeout_ms, true);
+          }
+        } else {
+          out = run(has_search ? search_timeout_ms : 0, false);
+        }
+      } catch (const std::exception &e) {
+        console->warn("send_records: {}", e.what());
+        return false;
       }
-      if (ordered_walk) {
-        txn.exec("SET LOCAL enable_bitmapscan = off");
-      }
-      auto res = txn.exec(sql, params);
-      txn.commit();
-      return res;
+      return true;
     };
 
-    pqxx::result r;
-    try {
-      if (try_trigram_first) {
-        try {
-          r = run(search_trigram_timeout_ms, false);
-        } catch (const pqxx::sql_error &e) {
-          if (!is_query_cancelled(e)) {
-            throw;
-          }
-          console->debug("send_records: retrying search without bitmap scans");
-          r = run(search_timeout_ms, true);
-        }
-      } else {
-        r = run(has_search ? search_timeout_ms : 0, false);
-      }
-    } catch (const std::exception &e) {
-      console->warn("send_records: {}", e.what());
-      return false;
-    }
-
     if (do_count) {
+      count_conditions.push_back(conditions.empty() ? "1=1" : join(conditions, " AND "));
+      if (count_conditions.size() != filters.size()) {
+        continue;
+      }
+      sql = "SELECT COUNT(*) FROM event WHERE (" + join(count_conditions, ") OR (") + ")";
+      pqxx::result r;
+      if (!run_query(sql, params, r)) {
+        return false;
+      }
       count += r.one_field().as<int64_t>();
     } else {
-      auto fetched = 0;
-      for (const auto &row : r) {
-        if (++fetched > limit) {
-          // The extra row proves more matching events remain on the relay.
-          if (has_more != nullptr) {
-            *has_more = true;
+      const auto now = std::time(nullptr);
+      auto valid_seen = 0;
+      bool has_cursor = false;
+      std::time_t cursor_created_at = 0;
+      std::string cursor_id;
+      bool done = false;
+      // Fetch one extra row so we can tell whether more matching events exist
+      // beyond the requested limit (NIP-67 EOSE completeness hint). If expired
+      // rows are skipped, continue scanning past the last row seen.
+      int batch_limit = limit + 1;
+      while (!done) {
+        std::string batch_sql = sql;
+        auto batch_conditions = conditions;
+        pqxx::params batch_params = params;
+        int batch_pno = pno;
+        if (has_cursor) {
+          batch_params.append(cursor_created_at);
+          auto ts_param = "$" + std::to_string(++batch_pno);
+          batch_params.append(cursor_id);
+          auto id_param = "$" + std::to_string(++batch_pno);
+          batch_conditions.push_back("(created_at < " + ts_param +
+                                     " OR (created_at = " + ts_param +
+                                     " AND id > " + id_param + "))");
+        }
+        if (!batch_conditions.empty()) {
+          batch_sql += " WHERE " + join(batch_conditions, " AND ");
+        }
+        batch_sql += " ORDER BY created_at DESC, id ASC LIMIT " +
+                     std::to_string(batch_limit);
+
+        pqxx::result r;
+        if (!run_query(batch_sql, batch_params, r)) {
+          return false;
+        }
+
+        int rows_in_batch = 0;
+        for (const auto &row : r) {
+          rows_in_batch++;
+          std::string row_id = row["id"].c_str();
+          std::time_t row_created_at = row["created_at"].as<std::time_t>();
+          cursor_created_at = row_created_at;
+          cursor_id = row_id;
+          has_cursor = true;
+
+          const char *j = row["tags"].c_str();
+          auto tags_json = nlohmann::json::parse(j);
+          if (tags_json.is_array() && !tags_json.empty()) {
+            std::vector<std::vector<std::string>> tags;
+            tags_json.get_to(tags);
+            if (has_expired_tags(tags, now)) {
+              continue;
+            }
           }
+
+          if (++valid_seen > limit) {
+            // The extra non-expired row proves more matching events remain.
+            if (has_more != nullptr) {
+              *has_more = true;
+            }
+            done = true;
+            break;
+          }
+
+          nlohmann::json ej;
+          ej["id"] = row_id;
+          ej["pubkey"] = row["pubkey"].c_str();
+          ej["created_at"] = row_created_at;
+          ej["kind"] = row["kind"].as<int>();
+          ej["tags"] = std::move(tags_json);
+          ej["content"] = row["content"].c_str();
+          ej["sig"] = row["sig"].c_str();
+
+          nlohmann::json reply = {"EVENT", sub, ej};
+          if (sent_ids.insert(row_id).second) {
+            sender(reply);
+          }
+        }
+        if (rows_in_batch < batch_limit) {
           break;
         }
-        nlohmann::json ej;
-        ej["id"] = row["id"].c_str();
-        ej["pubkey"] = row["pubkey"].c_str();
-        ej["created_at"] = row["created_at"].as<std::time_t>();
-        ej["kind"] = row["kind"].as<int>();
-        const char *j = row["tags"].c_str();
-        ej["tags"] = nlohmann::json::parse(j);
-        ej["content"] = row["content"].c_str();
-        ej["sig"] = row["sig"].c_str();
-
-        if (ej["tags"].is_array() && ej["tags"].size() > 0) {
-          std::vector<std::vector<std::string>> tags;
-          ej["tags"].get_to(tags);
-          if (has_expired_tags(tags, std::time(nullptr))) {
-            continue;
-          }
-        }
-
-        nlohmann::json reply = {"EVENT", sub, ej};
-        if (sent_ids.insert(ej["id"].get<std::string>()).second) {
-          sender(reply);
-        }
+        batch_limit = std::min(501, std::max((limit - valid_seen) + 1, 16));
       }
     }
   }
