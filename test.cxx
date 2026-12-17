@@ -126,6 +126,25 @@ static void test_event_json_roundtrip() {
   _ok(restored.content == original.content,
       "event content survives to_json/from_json");
   _ok(restored.sig == original.sig, "event sig survives to_json/from_json");
+
+  auto reject_bad = [&](nlohmann::json bad, const char* msg) {
+    bool threw = false;
+    try {
+      (void)bad.get<event_t>();
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    _ok(threw, "%s", msg);
+  };
+  auto bad_float_kind = j;
+  bad_float_kind["kind"] = 1.5;
+  reject_bad(bad_float_kind, "from_json rejects fractional kind");
+  auto bad_range_kind = j;
+  bad_range_kind["kind"] = 70000;
+  reject_bad(bad_range_kind, "from_json rejects kind above 65535");
+  auto bad_float_ts = j;
+  bad_float_ts["created_at"] = 1700000000.5;
+  reject_bad(bad_float_ts, "from_json rejects fractional created_at");
 }
 
 static void test_get_event_by_id() {

@@ -276,6 +276,7 @@ static void do_relay_req(WebSocket *ws, const nlohmann::json &data) {
       break;
     }
     if (filters.size() >= static_cast<size_t>(max_filters)) {
+      do_relay_close(ws, data);
       relay_closed(ws, sub, "error: too many filters");
       return;
     }
@@ -293,6 +294,8 @@ static void do_relay_req(WebSocket *ws, const nlohmann::json &data) {
     }
   }
   if (filters.empty()) {
+    // Closing an existing subscription id on rejected REQ must also remove it.
+    do_relay_close(ws, data);
     relay_closed(ws, sub, "error: invalid filter");
     return;
   }

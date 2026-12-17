@@ -83,32 +83,6 @@ bool notifier_publish(const event_t &);
 // NIP-13: count the number of leading zero bits in a hex-encoded event id.
 int count_leading_zero_bits(const std::string &);
 
-inline void to_json(nlohmann::json &j, const event_t &e) {
-  j = nlohmann::json{
-      {"id", e.id},           {"pubkey", e.pubkey},
-      {"content", e.content}, {"created_at", e.created_at},
-      {"kind", e.kind},       {"tags", e.tags},
-      {"sig", e.sig},
-  };
-}
-
-inline void from_json(const nlohmann::json &j, event_t &e) {
-  j.at("id").get_to(e.id);
-  j.at("pubkey").get_to(e.pubkey);
-  j.at("content").get_to(e.content);
-  j.at("created_at").get_to(e.created_at);
-  j.at("kind").get_to(e.kind);
-  j.at("tags").get_to(e.tags);
-  j.at("sig").get_to(e.sig);
-}
-
-inline std::string to_lower(std::string s) {
-  std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
-    return static_cast<char>(std::tolower(c));
-  });
-  return s;
-}
-
 inline bool json_to_int64(const nlohmann::json &j, int64_t &out) {
   if (j.is_number_unsigned()) {
     const auto u = j.get<uint64_t>();
@@ -123,6 +97,43 @@ inline bool json_to_int64(const nlohmann::json &j, int64_t &out) {
     return true;
   }
   return false;
+}
+
+inline void to_json(nlohmann::json &j, const event_t &e) {
+  j = nlohmann::json{
+      {"id", e.id},           {"pubkey", e.pubkey},
+      {"content", e.content}, {"created_at", e.created_at},
+      {"kind", e.kind},       {"tags", e.tags},
+      {"sig", e.sig},
+  };
+}
+
+inline void from_json(const nlohmann::json &j, event_t &e) {
+  if (!j.is_object()) {
+    throw std::invalid_argument("event must be an object");
+  }
+  j.at("id").get_to(e.id);
+  j.at("pubkey").get_to(e.pubkey);
+  j.at("content").get_to(e.content);
+  int64_t created_at = 0;
+  if (!json_to_int64(j.at("created_at"), created_at)) {
+    throw std::invalid_argument("invalid created_at");
+  }
+  e.created_at = static_cast<std::time_t>(created_at);
+  int64_t kind = 0;
+  if (!json_to_int64(j.at("kind"), kind) || kind < 0 || kind > 65535) {
+    throw std::invalid_argument("invalid kind");
+  }
+  e.kind = static_cast<int>(kind);
+  j.at("tags").get_to(e.tags);
+  j.at("sig").get_to(e.sig);
+}
+
+inline std::string to_lower(std::string s) {
+  std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  return s;
 }
 
 inline bool parse_filter(filter_t &filter, const nlohmann::json &data,
