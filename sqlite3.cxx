@@ -103,6 +103,107 @@ static bool insert_record(const event_t &ev) {
   return true;
 }
 
+static int replace_record(const event_t &ev, bool is_addressable) {
+  const std::string dtag = is_addressable ? extract_d_tag(ev.tags) : "";
+
+  if (sqlite3_exec(conn, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) !=
+      SQLITE_OK) {
+    console->error("{}", sqlite3_errmsg(conn));
+    return -1;
+  }
+
+  auto rollback = []() {
+    sqlite3_exec(conn, "ROLLBACK", nullptr, nullptr, nullptr);
+  };
+
+  // Check if a newer event, or an event with the same created_at and a lower
+  // or equal lexical id (NIP-01 tie-breaker), already exists.
+  const char *check_sql =
+      is_addressable
+          ? R"(SELECT 1 FROM event WHERE kind = ? AND pubkey = ?
+               AND (created_at > ? OR (created_at = ? AND id <= ?))
+               AND COALESCE((SELECT json_extract(tag.value, '$[1]')
+                             FROM json_each(event.tags) AS tag
+                             WHERE json_extract(tag.value, '$[0]') = 'd'
+                             LIMIT 1), '') = ?
+               LIMIT 1)"
+          : R"(SELECT 1 FROM event WHERE kind = ? AND pubkey = ?
+               AND (created_at > ? OR (created_at = ? AND id <= ?))
+               LIMIT 1)";
+  sqlite3_stmt *stmt = nullptr;
+  if (sqlite3_prepare_v2(conn, check_sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    console->error("{}", sqlite3_errmsg(conn));
+    rollback();
+    return -1;
+  }
+  sqlite3_bind_int(stmt, 1, ev.kind);
+  sqlite3_bind_text(stmt, 2, ev.pubkey.data(), (int)ev.pubkey.size(),
+                    SQLITE_TRANSIENT);
+  sqlite3_bind_int64(stmt, 3, ev.created_at);
+  sqlite3_bind_int64(stmt, 4, ev.created_at);
+  sqlite3_bind_text(stmt, 5, ev.id.data(), (int)ev.id.size(), SQLITE_TRANSIENT);
+  if (is_addressable) {
+    sqlite3_bind_text(stmt, 6, dtag.data(), (int)dtag.size(), SQLITE_TRANSIENT);
+  }
+  auto ret = sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+  if (ret == SQLITE_ROW) {
+    rollback();
+    return 0;
+  }
+  if (ret != SQLITE_DONE) {
+    console->error("{}", sqlite3_errmsg(conn));
+    rollback();
+    return -1;
+  }
+
+  // Delete older or tie-losing events in the same slot.
+  const char *del_sql =
+      is_addressable
+          ? R"(DELETE FROM event WHERE kind = ? AND pubkey = ?
+               AND (created_at < ? OR (created_at = ? AND id > ?))
+               AND COALESCE((SELECT json_extract(tag.value, '$[1]')
+                             FROM json_each(event.tags) AS tag
+                             WHERE json_extract(tag.value, '$[0]') = 'd'
+                             LIMIT 1), '') = ?)"
+          : R"(DELETE FROM event WHERE kind = ? AND pubkey = ?
+               AND (created_at < ? OR (created_at = ? AND id > ?)))";
+  stmt = nullptr;
+  if (sqlite3_prepare_v2(conn, del_sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    console->error("{}", sqlite3_errmsg(conn));
+    rollback();
+    return -1;
+  }
+  sqlite3_bind_int(stmt, 1, ev.kind);
+  sqlite3_bind_text(stmt, 2, ev.pubkey.data(), (int)ev.pubkey.size(),
+                    SQLITE_TRANSIENT);
+  sqlite3_bind_int64(stmt, 3, ev.created_at);
+  sqlite3_bind_int64(stmt, 4, ev.created_at);
+  sqlite3_bind_text(stmt, 5, ev.id.data(), (int)ev.id.size(), SQLITE_TRANSIENT);
+  if (is_addressable) {
+    sqlite3_bind_text(stmt, 6, dtag.data(), (int)dtag.size(), SQLITE_TRANSIENT);
+  }
+  ret = sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+  if (ret != SQLITE_DONE) {
+    console->error("{}", sqlite3_errmsg(conn));
+    rollback();
+    return -1;
+  }
+
+  if (!insert_record(ev)) {
+    rollback();
+    return -1;
+  }
+
+  if (sqlite3_exec(conn, "COMMIT", nullptr, nullptr, nullptr) != SQLITE_OK) {
+    console->error("{}", sqlite3_errmsg(conn));
+    rollback();
+    return -1;
+  }
+  return 1;
+}
+
 static bool send_records(std::function<void(const nlohmann::json &)> sender,
                          const std::string &sub,
                          const std::vector<filter_t> &filters, bool do_count,
@@ -436,9 +537,10 @@ static int delete_record_by_kind_and_pubkey_and_dtag(
   }
   const auto sql =
       R"(DELETE FROM event WHERE kind = ? AND pubkey = ? AND created_at < ?
-         AND EXISTS (SELECT 1 FROM json_each(event.tags) AS tag
-                     WHERE json_extract(tag.value, '$[0]') = ?
-                       AND json_extract(tag.value, '$[1]') = ?))";
+         AND COALESCE((SELECT json_extract(tag.value, '$[1]')
+                       FROM json_each(event.tags) AS tag
+                       WHERE json_extract(tag.value, '$[0]') = ?
+                       LIMIT 1), '') = ?)";
   sqlite3_stmt *stmt = nullptr;
   if (sqlite3_prepare_v2(conn, sql, -1, &stmt, nullptr) != SQLITE_OK) {
     console->error("{}", sqlite3_errmsg(conn));
@@ -567,6 +669,7 @@ void storage_context_init_sqlite3(storage_context_t &ctx) {
   ctx.deinit = storage_deinit;
   ctx.get_event_by_id = get_event_by_id;
   ctx.insert_record = insert_record;
+  ctx.replace_record = replace_record;
   ctx.delete_record_by_id_and_pubkey = delete_record_by_id_and_pubkey;
   ctx.delete_record_by_kind_and_pubkey = delete_record_by_kind_and_pubkey;
   ctx.delete_record_by_kind_and_pubkey_and_dtag =

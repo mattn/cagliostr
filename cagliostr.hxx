@@ -42,6 +42,10 @@ using storage_context_t = struct storage_context_t {
   void (*deinit)();
   std::optional<event_t> (*get_event_by_id)(const std::string &);
   bool (*insert_record)(const event_t &);
+  // NIP-01 atomic replacement for replaceable (is_addressable=false) and
+  // addressable (is_addressable=true) events. Returns 1 if inserted, 0 if a
+  // newer or equal-winning event already exists, -1 on storage error.
+  int (*replace_record)(const event_t &, bool);
   int (*delete_record_by_id_and_pubkey)(const std::string &,
                                         const std::string &);
   int (*delete_record_by_kind_and_pubkey)(int, const std::string &,
@@ -139,6 +143,18 @@ inline bool created_at_within_limits(std::time_t created_at, std::time_t now,
     return false;
   }
   return true;
+}
+
+// NIP-01: the identifier of an addressable event is the value of its first
+// "d" tag (or "" when absent or empty).
+inline std::string
+extract_d_tag(const std::vector<std::vector<std::string>> &tags) {
+  for (const auto &tag : tags) {
+    if (!tag.empty() && tag[0] == "d") {
+      return tag.size() >= 2 ? tag[1] : "";
+    }
+  }
+  return "";
 }
 
 inline bool filter_may_match_gift_wrap(const filter_t &filter) {

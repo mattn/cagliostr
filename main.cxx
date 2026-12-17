@@ -846,28 +846,24 @@ static void do_relay_event(WebSocket *ws, const nlohmann::json &data) {
         broadcast_event(ev);
         return;
       } else if (ev.kind == 0 || ev.kind == 3 ||
-                 (10000 <= ev.kind && ev.kind < 20000)) {
-        if (storage_ctx.delete_record_by_kind_and_pubkey(ev.kind, ev.pubkey,
-                                                         ev.created_at) < 0) {
+                 (10000 <= ev.kind && ev.kind < 20000) ||
+                 (30000 <= ev.kind && ev.kind < 40000)) {
+        const bool is_addressable = (30000 <= ev.kind && ev.kind < 40000);
+        const int r = storage_ctx.replace_record(ev, is_addressable);
+        if (r < 0) {
           relay_ok(ws, ev.id, false, "error: failed to replace event");
           return;
         }
-      } else if (30000 <= ev.kind && ev.kind < 40000) {
-        std::string d;
-        for (const auto &tag : ev.tags) {
-          if (tag.size() >= 2 && tag[0] == "d") {
-            if (storage_ctx.delete_record_by_kind_and_pubkey_and_dtag(
-                    ev.kind, ev.pubkey, tag, ev.created_at) < 0) {
-              relay_ok(ws, ev.id, false, "error: failed to replace event");
-              return;
-            }
-          }
+        if (r == 0) {
+          relay_ok(ws, ev.id, false,
+                   "duplicate: newer or identical event already exists");
+          return;
         }
-      }
-
-      if (!storage_ctx.insert_record(ev)) {
-        relay_ok(ws, ev.id, false, "duplicate: event already exists");
-        return;
+      } else {
+        if (!storage_ctx.insert_record(ev)) {
+          relay_ok(ws, ev.id, false, "duplicate: event already exists");
+          return;
+        }
       }
     }
 
