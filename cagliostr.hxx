@@ -387,6 +387,11 @@ inline bool has_expired_tags(const std::vector<std::vector<std::string>> &tags,
   return false;
 }
 
+inline bool is_postgresql_dsn(const std::string &dsn) {
+  return dsn.rfind("postgres://", 0) == 0 ||
+         dsn.rfind("postgresql://", 0) == 0;
+}
+
 inline std::string escape_like(const std::string &data) {
   std::string result;
   for (const auto c : data) {

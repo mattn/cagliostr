@@ -5,8 +5,9 @@
 
 #include <App.h>
 
-#include <deque>
+#include <atomic>
 #include <iomanip>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -476,15 +477,18 @@ static void deliver_event(const event_t &ev) {
 // Ids of events this instance broadcast itself, so that their echo from the
 // Redis channel is not delivered a second time. Bounded FIFO; only touched on
 // the event-loop thread and only when Redis is configured.
-static std::unordered_set<std::string> local_event_ids;
-static std::deque<std::string> local_event_order;
+static std::list<std::string> local_event_order;
+static std::unordered_map<std::string, std::list<std::string>::iterator>
+    local_event_ids;
 static constexpr size_t local_event_ids_max = 4096;
 
 static void remember_local_event(const std::string &id) {
-  if (!local_event_ids.insert(id).second) {
+  if (local_event_ids.find(id) != local_event_ids.end()) {
     return;
   }
   local_event_order.push_back(id);
+  auto it = std::prev(local_event_order.end());
+  local_event_ids.emplace(id, it);
   if (local_event_order.size() > local_event_ids_max) {
     local_event_ids.erase(local_event_order.front());
     local_event_order.pop_front();
@@ -492,7 +496,13 @@ static void remember_local_event(const std::string &id) {
 }
 
 static bool forget_local_event(const std::string &id) {
-  return local_event_ids.erase(id) > 0;
+  auto it = local_event_ids.find(id);
+  if (it == local_event_ids.end()) {
+    return false;
+  }
+  local_event_order.erase(it->second);
+  local_event_ids.erase(it);
+  return true;
 }
 
 // Fan an accepted event out to subscribers. Local clients are always served
@@ -861,13 +871,16 @@ static std::string env(const char *name, const char *default_value) {
 }
 
 static uWS::App *global_app = nullptr;
+static std::atomic<bool> event_loop_active{false};
 
 // Set from the signal handler and polled on the loop thread. Only
 // async-signal-safe operations are allowed in the handler itself, so it does
 // nothing but raise this flag; the actual shutdown runs in shutdown_poll().
 static volatile std::sig_atomic_t shutdown_requested = 0;
 
-static void signal_handler(int /*signum*/) { shutdown_requested = 1; }
+static void signal_handler(int signum) {
+  shutdown_requested = signum ? signum : 1;
+}
 
 // Runs on the event-loop thread via a uSockets timer, so touching subscribers,
 // sending messages and closing the app are all safe here.
@@ -875,16 +888,21 @@ static void shutdown_poll(struct us_timer_t *t) {
   if (!shutdown_requested) {
     return;
   }
-  console->warn("!! SIGINT");
+  console->warn("!! shutting down (signal {})",
+                static_cast<int>(shutdown_requested));
+  std::unordered_set<WebSocket *> sockets;
   {
     std::lock_guard<std::mutex> lock(subscribers_mutex);
-    for (auto &s : subscribers) {
-      if (s.ws == nullptr) {
-        continue;
+    for (const auto &s : subscribers) {
+      if (s.ws != nullptr) {
+        sockets.insert(s.ws);
       }
-      relay_notice(s.ws, "shutdown...");
     }
   }
+  for (WebSocket *ws : sockets) {
+    relay_notice(ws, "shutdown...");
+  }
+  event_loop_active.store(false);
   us_timer_close(t);
   if (global_app) {
     global_app->close();
@@ -952,23 +970,16 @@ static void ws_message_handler(WebSocket *ws, std::string_view message,
 
     if (method == "REQ") {
       if (payload.size() < 3) {
-        if (payload[1].is_string()) {
-          relay_closed(ws, payload[1].get<std::string>(),
-                       "error: invalid request");
-        } else {
-          relay_notice(ws, "error: invalid request");
-        }
+        do_relay_close(ws, payload);
+        relay_closed(ws, payload[1].get<std::string>(),
+                     "error: invalid request");
         return;
       }
       do_relay_req(ws, payload);
     } else if (method == "COUNT") {
       if (payload.size() < 3) {
-        if (payload[1].is_string()) {
-          relay_closed(ws, payload[1].get<std::string>(),
-                       "error: invalid request");
-        } else {
-          relay_notice(ws, "error: invalid request");
-        }
+        relay_closed(ws, payload[1].get<std::string>(),
+                     "error: invalid request");
         return;
       }
       do_relay_count(ws, payload);
@@ -1060,9 +1071,10 @@ static void http_options_handler(uWS::HttpResponse<false> *res,
   res->end();
 }
 
-static void server(short port) {
+static bool server(int port) {
   uWS::App app;
   global_app = &app;
+  bool listen_ok = false;
 
   app.ws<PerSocketData>(
          "/*",
@@ -1096,13 +1108,19 @@ static void server(short port) {
       .get("/", http_get_handler)
       .options("/*", http_options_handler)
       .listen(port,
-              [port](auto *listen_socket) {
+              [port, &listen_ok](auto *listen_socket) {
                 if (listen_socket) {
+                  listen_ok = true;
                   console->info("server started :{}", port);
                 } else {
                   console->error("Failed to listen on port {}", port);
                 }
               });
+
+  if (!listen_ok) {
+    global_app = nullptr;
+    return false;
+  }
 
   // Poll the shutdown flag on the loop thread so the signal handler itself
   // only needs to do an async-signal-safe flag write.
@@ -1110,9 +1128,14 @@ static void server(short port) {
       us_create_timer((struct us_loop_t *)uWS::Loop::get(), 0, 0);
   us_timer_set(shutdown_timer, shutdown_poll, 200, 200);
 
+  event_loop_active.store(true);
   app.run();
+  event_loop_active.store(false);
 
+  // Stop the notifier thread before app (and its loop state) goes out of scope.
+  notifier_deinit();
   global_app = nullptr;
+  return true;
 }
 
 int main(int argc, char *argv[]) {
@@ -1166,10 +1189,10 @@ int main(int argc, char *argv[]) {
         .metavar("REDIS_URL")
         .nargs(1);
     program.add_argument("-port")
-        .default_value(static_cast<short>(7447))
+        .default_value(7447)
         .help("port number")
         .metavar("PORT")
-        .scan<'i', short>()
+        .scan<'i', int>()
         .nargs(1);
     program.parse_args(argc, argv);
   } catch (const std::exception &err) {
@@ -1178,13 +1201,26 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
+  const int port = program.get<int>("-port");
+  if (port < 1 || port > 65535) {
+    std::cerr << "invalid port number: " << port << std::endl;
+    return 1;
+  }
+  const int min_pow = program.get<int>("-min-pow");
+  const int lower_limit = program.get<int>("-created-at-lower-limit");
+  const int upper_limit = program.get<int>("-created-at-upper-limit");
+  if (min_pow < 0 || lower_limit < 0 || upper_limit < 0) {
+    std::cerr << "limit and difficulty options must be non-negative"
+              << std::endl;
+    return 1;
+  }
+
   spdlog::set_level(
       spdlog::level::from_str(program.get<std::string>("-loglevel")));
   spdlog::set_pattern("[%Y-%m-%d %H:%M:%S] [%^%l%$] %v");
 
-  std::string prefix = "postgres://";
   auto database = program.get<std::string>("-database");
-  if (!database.compare(0, prefix.size(), prefix)) {
+  if (is_postgresql_dsn(database)) {
     storage_context_init_postgresql(storage_ctx);
   } else {
     storage_context_init_sqlite3(storage_ctx);
@@ -1216,10 +1252,10 @@ int main(int argc, char *argv[]) {
     nip11["relay_countries"] = std::move(countries);
   }
 
-  nip11["limitation"]["min_pow_difficulty"] = program.get<int>("-min-pow");
+  nip11["limitation"]["min_pow_difficulty"] = min_pow;
 
-  created_at_lower_limit = program.get<int>("-created-at-lower-limit");
-  created_at_upper_limit = program.get<int>("-created-at-upper-limit");
+  created_at_lower_limit = lower_limit;
+  created_at_upper_limit = upper_limit;
 
   const auto redis_url = program.get<std::string>("-redis");
   if (!redis_url.empty()) {
@@ -1231,7 +1267,14 @@ int main(int argc, char *argv[]) {
         notifier_init(redis_url, channel, [loop](const event_t &ev) {
           // Arrives on the notifier thread; subscribers and their sockets may
           // only be touched from the loop thread.
-          loop->defer([ev] { deliver_remote_event(ev); });
+          if (!event_loop_active.load()) {
+            return;
+          }
+          loop->defer([ev] {
+            if (event_loop_active.load()) {
+              deliver_remote_event(ev);
+            }
+          });
         });
     if (!ok) {
       storage_ctx.deinit();
@@ -1239,12 +1282,15 @@ int main(int argc, char *argv[]) {
     }
   }
 
-  // Setup signal handler
+  // Setup signal handlers (SIGINT for interactive stop, SIGTERM for containers/k8s)
   std::signal(SIGINT, signal_handler);
+#ifdef SIGTERM
+  std::signal(SIGTERM, signal_handler);
+#endif
 
-  server(program.get<short>("-port"));
+  const bool started = server(port);
 
   notifier_deinit();
   storage_ctx.deinit();
-  return 0;
+  return started ? 0 : 1;
 }
