@@ -318,8 +318,11 @@ static bool send_records(std::function<void(const nlohmann::json &)> sender,
         params.append(tag[i]);
       }
       auto values = make_placeholders(tag.size() - 1, pno);
-      // Keep the GIN-indexed value prefilter, then check the exact tag pair.
-      conditions.push_back("tagvalues && ARRAY[" + values + "]");
+      // tags_to_tagvalues only indexes single-character tag names, so only
+      // apply the GIN value prefilter for single-byte ASCII tag keys.
+      if (tag[0].size() == 1 && static_cast<unsigned char>(tag[0][0]) < 0x80) {
+        conditions.push_back("tagvalues && ARRAY[" + values + "]");
+      }
       conditions.push_back(
           "EXISTS (SELECT 1 FROM jsonb_array_elements(event.tags) AS tag "
           "WHERE tag->>0 = " + key + " AND tag->>1 IN (" + values + "))");
@@ -451,13 +454,20 @@ static bool send_records(std::function<void(const nlohmann::json &)> sender,
           has_cursor = true;
 
           const char *j = row["tags"].c_str();
-          auto tags_json = nlohmann::json::parse(j);
-          if (tags_json.is_array() && !tags_json.empty()) {
-            std::vector<std::vector<std::string>> tags;
-            tags_json.get_to(tags);
-            if (has_expired_tags(tags, now)) {
-              continue;
+          nlohmann::json tags_json;
+          try {
+            tags_json = nlohmann::json::parse(j);
+            if (tags_json.is_array() && !tags_json.empty()) {
+              std::vector<std::vector<std::string>> tags;
+              tags_json.get_to(tags);
+              if (has_expired_tags(tags, now)) {
+                continue;
+              }
             }
+          } catch (const std::exception &e) {
+            console->warn("send_records: skipping row with invalid tags {}: {}",
+                          row_id, e.what());
+            continue;
           }
 
           if (++valid_seen > limit) {
@@ -506,8 +516,8 @@ static int delete_record_by_id_and_pubkey(const std::string &id,
     return -1;
   }
   const auto sql = R"(DELETE FROM event WHERE id = $1 AND pubkey = $2)";
-  pqxx::work txn(*conn);
   try {
+    pqxx::work txn(*conn);
     pqxx::result r = txn.exec(sql, pqxx::params{id, pubkey});
     txn.commit();
     return r.affected_rows();
@@ -524,8 +534,8 @@ static int delete_record_by_kind_and_pubkey(int kind, const std::string &pubkey,
   }
   const auto sql =
       R"(DELETE FROM event WHERE kind = $1 AND pubkey = $2 AND created_at < $3)";
-  pqxx::work txn(*conn);
   try {
+    pqxx::work txn(*conn);
     pqxx::result r = txn.exec(sql, pqxx::params{kind, pubkey, created_at});
     txn.commit();
     return r.affected_rows();
@@ -594,8 +604,8 @@ static int delete_all_events_by_pubkey(const std::string &pubkey,
   }
   const auto sql =
       R"(DELETE FROM event WHERE pubkey = $1 AND created_at <= $2 AND kind != 62)";
-  pqxx::work txn(*conn);
   try {
+    pqxx::work txn(*conn);
     pqxx::result r = txn.exec(sql, pqxx::params{pubkey, created_at});
     txn.commit();
     return r.affected_rows();

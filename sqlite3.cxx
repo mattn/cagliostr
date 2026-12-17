@@ -34,40 +34,62 @@ static std::string join(const std::vector<std::string> &v,
   return s;
 }
 
+struct StmtGuard {
+  sqlite3_stmt *stmt{nullptr};
+  ~StmtGuard() {
+    if (stmt) {
+      sqlite3_finalize(stmt);
+    }
+  }
+};
+
+static std::string column_string(sqlite3_stmt *stmt, int col) {
+  const auto *text = sqlite3_column_text(stmt, col);
+  const int bytes = sqlite3_column_bytes(stmt, col);
+  if (text == nullptr || bytes <= 0) {
+    return "";
+  }
+  return std::string(reinterpret_cast<const char *>(text),
+                     static_cast<size_t>(bytes));
+}
+
 static std::optional<event_t> get_event_by_id(const std::string &id) {
   std::string sql =
       R"(SELECT id, pubkey, created_at, kind, tags, content, sig FROM event WHERE id = ?)";
 
-  sqlite3_stmt *stmt = nullptr;
-  auto ret =
-      sqlite3_prepare_v2(conn, sql.data(), (int)sql.size(), &stmt, nullptr);
+  StmtGuard guard;
+  auto ret = sqlite3_prepare_v2(conn, sql.data(), (int)sql.size(), &guard.stmt,
+                                nullptr);
   if (ret != SQLITE_OK) {
     console->error("{}", sqlite3_errmsg(conn));
     return std::nullopt;
   }
 
-  sqlite3_bind_text(stmt, 1, id.data(), (int)id.size(), SQLITE_TRANSIENT);
-  ret = sqlite3_step(stmt);
+  sqlite3_bind_text(guard.stmt, 1, id.data(), (int)id.size(), SQLITE_TRANSIENT);
+  ret = sqlite3_step(guard.stmt);
   if (ret != SQLITE_ROW) {
     if (ret != SQLITE_DONE) {
       console->error("{}", sqlite3_errmsg(conn));
     }
-    sqlite3_finalize(stmt);
     return std::nullopt;
   }
 
-  nlohmann::json ej;
-  ej["id"] = (char *)sqlite3_column_text(stmt, 0);
-  ej["pubkey"] = (char *)sqlite3_column_text(stmt, 1);
-  ej["created_at"] = sqlite3_column_int64(stmt, 2);
-  ej["kind"] = sqlite3_column_int(stmt, 3);
-  const unsigned char *j = sqlite3_column_text(stmt, 4);
-  ej["tags"] = nlohmann::json::parse(j);
-  ej["content"] = std::string(reinterpret_cast<const char *>(sqlite3_column_text(stmt, 5)),
-                                    sqlite3_column_bytes(stmt, 5));
-  ej["sig"] = (char *)sqlite3_column_text(stmt, 6);
-  sqlite3_finalize(stmt);
-  return ej;
+  try {
+    nlohmann::json ej;
+    ej["id"] = column_string(guard.stmt, 0);
+    ej["pubkey"] = column_string(guard.stmt, 1);
+    ej["created_at"] = sqlite3_column_int64(guard.stmt, 2);
+    ej["kind"] = sqlite3_column_int(guard.stmt, 3);
+    auto tags_str = column_string(guard.stmt, 4);
+    ej["tags"] =
+        tags_str.empty() ? nlohmann::json::array() : nlohmann::json::parse(tags_str);
+    ej["content"] = column_string(guard.stmt, 5);
+    ej["sig"] = column_string(guard.stmt, 6);
+    return ej.get<event_t>();
+  } catch (const std::exception &e) {
+    console->error("get_event_by_id: {}", e.what());
+    return std::nullopt;
+  }
 }
 
 static bool insert_record(const event_t &ev) {
@@ -380,13 +402,14 @@ static bool send_records(std::function<void(const nlohmann::json &)> sender,
         }
         batch_sql += " ORDER BY created_at DESC, id ASC LIMIT ?";
 
-        sqlite3_stmt *stmt = nullptr;
+        StmtGuard guard;
         auto ret = sqlite3_prepare_v2(conn, batch_sql.data(),
-                                      (int)batch_sql.size(), &stmt, nullptr);
+                                      (int)batch_sql.size(), &guard.stmt, nullptr);
         if (ret != SQLITE_OK) {
           console->error("{}", sqlite3_errmsg(conn));
           return false;
         }
+        auto *stmt = guard.stmt;
 
         int bind_idx = 1;
         for (decltype(params.size()) i = 0; i < params.size(); i++) {
@@ -416,24 +439,31 @@ static bool send_records(std::function<void(const nlohmann::json &)> sender,
           }
           if (ret != SQLITE_ROW) {
             console->error("{}", sqlite3_errmsg(conn));
-            sqlite3_finalize(stmt);
             return false;
           }
           rows_in_batch++;
-          std::string row_id((char *)sqlite3_column_text(stmt, 0));
+          std::string row_id = column_string(stmt, 0);
           std::time_t row_created_at = sqlite3_column_int64(stmt, 2);
           cursor_created_at = row_created_at;
           cursor_id = row_id;
           has_cursor = true;
 
-          const unsigned char *j = sqlite3_column_text(stmt, 4);
-          auto tags_json = nlohmann::json::parse(j);
-          if (tags_json.is_array() && !tags_json.empty()) {
-            std::vector<std::vector<std::string>> tags;
-            tags_json.get_to(tags);
-            if (has_expired_tags(tags, now)) {
-              continue;
+          auto tags_str = column_string(stmt, 4);
+          nlohmann::json tags_json;
+          try {
+            tags_json = tags_str.empty() ? nlohmann::json::array()
+                                         : nlohmann::json::parse(tags_str);
+            if (tags_json.is_array() && !tags_json.empty()) {
+              std::vector<std::vector<std::string>> tags;
+              tags_json.get_to(tags);
+              if (has_expired_tags(tags, now)) {
+                continue;
+              }
             }
+          } catch (const std::exception &e) {
+            console->warn("send_records: skipping row with invalid tags {}: {}",
+                          row_id, e.what());
+            continue;
           }
 
           if (++valid_seen > limit) {
@@ -447,21 +477,18 @@ static bool send_records(std::function<void(const nlohmann::json &)> sender,
 
           nlohmann::json ej;
           ej["id"] = row_id;
-          ej["pubkey"] = (char *)sqlite3_column_text(stmt, 1);
+          ej["pubkey"] = column_string(stmt, 1);
           ej["created_at"] = row_created_at;
           ej["kind"] = sqlite3_column_int(stmt, 3);
           ej["tags"] = std::move(tags_json);
-          ej["content"] = std::string(
-              reinterpret_cast<const char *>(sqlite3_column_text(stmt, 5)),
-              sqlite3_column_bytes(stmt, 5));
-          ej["sig"] = (char *)sqlite3_column_text(stmt, 6);
+          ej["content"] = column_string(stmt, 5);
+          ej["sig"] = column_string(stmt, 6);
 
           nlohmann::json reply = {"EVENT", sub, ej};
           if (sent_ids.insert(row_id).second) {
             sender(reply);
           }
         }
-        sqlite3_finalize(stmt);
         if (rows_in_batch < batch_limit) {
           break;
         }
@@ -621,15 +648,24 @@ static void sqlite3_trace_callback(void * /*user_data*/,
   console->debug("{}", statement);
 }
 
+static void storage_deinit() {
+  if (conn != nullptr) {
+    sqlite3_close_v2(conn);
+    conn = nullptr;
+  }
+}
+
 static void storage_init(const std::string &dsn) {
   console->debug("initialize storage");
+  storage_deinit();
 
   auto ret = sqlite3_open_v2(dsn.c_str(), &conn,
                              SQLITE_OPEN_URI | SQLITE_OPEN_READWRITE |
                                  SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX,
                              nullptr);
   if (ret != SQLITE_OK) {
-    console->error("{}", sqlite3_errmsg(conn));
+    console->error("{}", conn ? sqlite3_errmsg(conn) : "out of memory");
+    storage_deinit();
     throw std::runtime_error("unable to connect to database");
   }
   sqlite3_trace(conn, sqlite3_trace_callback, nullptr);
@@ -658,11 +694,10 @@ static void storage_init(const std::string &dsn) {
   ret = sqlite3_exec(conn, sql, nullptr, nullptr, nullptr);
   if (ret != SQLITE_OK) {
     console->error("{}", sqlite3_errmsg(conn));
+    storage_deinit();
     throw std::runtime_error("unable to connect to database");
   }
 }
-
-static void storage_deinit() { sqlite3_close_v2(conn); }
 
 void storage_context_init_sqlite3(storage_context_t &ctx) {
   ctx.init = storage_init;
