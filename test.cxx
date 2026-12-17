@@ -1084,6 +1084,15 @@ static void test_protected_and_relay_matching() {
   _ok(matches_relay_tag("wss://relay.example.com", "wss://relay.example.com/",
                         false),
       "trailing slashes are normalized on service_url");
+
+  _ok(is_postgresql_dsn("postgres://user:pass@localhost/db"),
+      "postgres:// scheme is detected as PostgreSQL");
+  _ok(is_postgresql_dsn("postgresql://user:pass@localhost/db"),
+      "postgresql:// scheme is detected as PostgreSQL");
+  _ok(!is_postgresql_dsn("./cagliostr.sqlite"),
+      "file path is not detected as PostgreSQL");
+  _ok(!is_postgresql_dsn("file:postgres://test.sqlite"),
+      "embedded postgres:// is not detected as PostgreSQL");
 }
 
 int main() {

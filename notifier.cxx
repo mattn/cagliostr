@@ -78,6 +78,7 @@ void subscribe_loop(notifier_t &n) {
 
 bool notifier_init(const std::string &url, const std::string &channel,
                    std::function<void(const event_t &)> on_event) {
+  notifier_deinit();
   try {
     sw::redis::Uri uri(url);
     auto opts = uri.connection_options();
