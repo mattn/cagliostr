@@ -446,6 +446,7 @@ static void test_tag_filter_matching() {
       make_event("tag-wrong-key", "owner", 1700000002, 1, {{"r", "one"}}, ""),
       make_event("tag-wrong-case", "owner", 1700000003, 1, {{"t", "ONE"}}, ""),
       make_event("tag-literal", "owner", 1700000004, 1, {{"t", "a_%\\b\""}}, ""),
+      make_event("tag-multi-char", "owner", 1700000005, 1, {{"client", "cagliostr-test"}}, ""),
   };
   for (const auto& ev : events) _ok(storage_ctx.insert_record(ev), "insert tag fixture");
   auto query = [&](std::vector<std::vector<std::string>> tags, std::vector<std::string> expected) {
@@ -465,6 +466,9 @@ static void test_tag_filter_matching() {
   query({{"t", "one", "ONE"}}, {"tag-wrong-case", "tag-one", "tag-extra"});
   query({{"T", "one"}}, {});
   query({{"t", "a_%\\b\""}}, {"tag-literal"});
+  query({{"client", "cagliostr-test"}}, {"tag-multi-char"});
+  storage_ctx.deinit();
+  // Second deinit must be a safe no-op.
   storage_ctx.deinit();
 }
 
