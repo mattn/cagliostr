@@ -161,7 +161,7 @@ static void test_wide_timestamps() {
   filter.since = ev.created_at;
   filter.until = ev.created_at;
   _ok(storage_ctx.send_records([&](const nlohmann::json& r) { replies.push_back(r); },
-                               "wide", {filter}, false, nullptr), "query wide timestamp");
+                               "wide", {filter}, false, nullptr, ""), "query wide timestamp");
   _ok(replies.size() == 1 && replies[0][2] == nlohmann::json(ev), "query preserves wide timestamp");
   storage_ctx.deinit();
 }
@@ -202,7 +202,7 @@ static void test_sqlite_event_roundtrip() {
   filter.since = ev.created_at;
   filter.until = ev.created_at;
   _ok(storage_ctx.send_records([&](const nlohmann::json& r) { replies.push_back(r); },
-                               "roundtrip", {filter}, false, nullptr), "query wide timestamp");
+                               "roundtrip", {filter}, false, nullptr, ""), "query wide timestamp");
   _ok(replies.size() == 1 && replies[0][2] == nlohmann::json(ev),
       "subscription preserves complete event");
   _ok(storage_ctx.delete_record_by_kind_and_pubkey(ev.kind, ev.pubkey, ev.created_at) == 0,
@@ -248,7 +248,7 @@ static void test_send_records_filters() {
 
   filter_t by_id;
   by_id.ids = {ev1.id};
-  _ok(storage_ctx.send_records(sender, "sub-id", {by_id}, false, nullptr),
+  _ok(storage_ctx.send_records(sender, "sub-id", {by_id}, false, nullptr, ""),
       "send_records succeeds for id filter");
   _ok(replies.size() == 1, "send_records id filter returns one event");
   _ok(replies[0][0] == "EVENT", "send_records returns EVENT message");
@@ -259,7 +259,7 @@ static void test_send_records_filters() {
   filter_t by_author_kind;
   by_author_kind.authors = {pubkey2};
   by_author_kind.kinds = {2};
-  _ok(storage_ctx.send_records(sender, "sub-author-kind", {by_author_kind}, false, nullptr),
+  _ok(storage_ctx.send_records(sender, "sub-author-kind", {by_author_kind}, false, nullptr, ""),
       "send_records succeeds for author and kind filters");
   _ok(replies.size() == 1, "send_records author and kind filters return one event");
   _ok(replies[0][2]["id"] == ev2.id,
@@ -269,7 +269,7 @@ static void test_send_records_filters() {
   filter_t by_tag_search;
   by_tag_search.tags = {{"p", "friend-1"}};
   by_tag_search.search = "100%";
-  _ok(storage_ctx.send_records(sender, "sub-tag-search", {by_tag_search}, false, nullptr),
+  _ok(storage_ctx.send_records(sender, "sub-tag-search", {by_tag_search}, false, nullptr, ""),
       "send_records succeeds for tag and search filters");
   _ok(replies.size() == 1, "send_records tag and search filters return one event");
   _ok(replies[0][2]["id"] == ev1.id,
@@ -279,7 +279,7 @@ static void test_send_records_filters() {
   filter_t by_since_until;
   by_since_until.since = 1700000150;
   by_since_until.until = 1700000250;
-  _ok(storage_ctx.send_records(sender, "sub-time-range", {by_since_until}, false, nullptr),
+  _ok(storage_ctx.send_records(sender, "sub-time-range", {by_since_until}, false, nullptr, ""),
       "send_records succeeds for since/until filter");
   _ok(replies.size() == 1, "send_records since/until filter returns one event");
   _ok(replies[0][2]["id"] == ev2.id,
@@ -290,7 +290,7 @@ static void test_send_records_filters() {
   visible_only.until = 1700000250;
   visible_only.limit = 2;
   bool has_more = true;
-  _ok(storage_ctx.send_records(sender, "sub-visible-limit", {visible_only}, false, &has_more),
+  _ok(storage_ctx.send_records(sender, "sub-visible-limit", {visible_only}, false, &has_more, ""),
       "send_records succeeds for limit filter over visible rows");
   _ok(replies.size() == 2, "send_records respects limit for visible rows");
   _ok(replies[0][2]["id"] == ev2.id, "send_records orders visible rows by created_at desc");
@@ -304,7 +304,7 @@ static void test_send_records_filters() {
   more_rows.until = 1700000250;
   more_rows.limit = 1;
   has_more = false;
-  _ok(storage_ctx.send_records(sender, "sub-more", {more_rows}, false, &has_more),
+  _ok(storage_ctx.send_records(sender, "sub-more", {more_rows}, false, &has_more, ""),
       "send_records succeeds for limit filter with more events");
   _ok(replies.size() == 1, "send_records honors the requested limit");
   _ok(replies[0][2]["id"] == ev2.id, "send_records returns newest event first");
@@ -314,7 +314,7 @@ static void test_send_records_filters() {
   filter_t live_only;
   live_only.limit = 0;
   has_more = false;
-  _ok(storage_ctx.send_records(sender, "sub-live-only", {live_only}, false, &has_more),
+  _ok(storage_ctx.send_records(sender, "sub-live-only", {live_only}, false, &has_more, ""),
       "send_records accepts a zero limit");
   _ok(replies.empty(), "limit zero returns no stored events");
   _ok(has_more, "limit zero reports that stored events remain");
@@ -322,14 +322,14 @@ static void test_send_records_filters() {
 
   filter_t all_rows;
   all_rows.limit = 10;
-  _ok(storage_ctx.send_records(sender, "sub-expiration", {all_rows}, false, nullptr),
+  _ok(storage_ctx.send_records(sender, "sub-expiration", {all_rows}, false, nullptr, ""),
       "send_records succeeds when expired rows are present");
   _ok(replies.size() == 2, "send_records omits expired events from EVENT replies");
   _ok(replies[0][2]["id"] == ev2.id, "send_records still returns newest visible row");
   _ok(replies[1][2]["id"] == ev1.id, "send_records still returns older visible row");
   replies.clear();
 
-  _ok(storage_ctx.send_records(sender, "sub-count", {all_rows}, true, nullptr),
+  _ok(storage_ctx.send_records(sender, "sub-count", {all_rows}, true, nullptr, ""),
       "send_records succeeds for count");
   _ok(replies.size() == 1, "send_records count returns one message");
   _ok(replies[0][0] == "COUNT", "send_records count returns COUNT message");
@@ -348,28 +348,28 @@ static void test_overlapping_filters() {
   std::vector<std::string> ids;
   auto sender = [&](const nlohmann::json& r) { ids.push_back(r[2]["id"]); };
   filter_t all;
-  _ok(storage_ctx.send_records(sender, "query", {all, all}, false, nullptr), "query overlapping filters");
+  _ok(storage_ctx.send_records(sender, "query", {all, all}, false, nullptr, ""), "query overlapping filters");
   _ok(ids == std::vector<std::string>({first.id, second.id}), "emit each event once in timestamp/id order");
   filter_t by_id;
   by_id.ids = {first.id};
   by_id.limit = 0;
   int count = -1;
   _ok(storage_ctx.send_records([&](const nlohmann::json& r) { count = r[2]["count"]; },
-                               "count", {by_id, all}, true, nullptr), "count overlapping filters");
+                               "count", {by_id, all}, true, nullptr, ""), "count overlapping filters");
   _ok(count == 2, "count is a union and ignores filter limits");
   filter_t tagged;
   tagged.tags = {{"t", "missing"}};
   _ok(storage_ctx.send_records([&](const nlohmann::json& r) { count = r[2]["count"]; },
-                               "count", {tagged, by_id}, true, nullptr), "count distinct parameterized filters");
+                               "count", {tagged, by_id}, true, nullptr, ""), "count distinct parameterized filters");
   _ok(count == 1, "each filter retains its own parameter bindings");
   by_id.ids = {"absent"};
   _ok(storage_ctx.send_records([&](const nlohmann::json& r) { count = r[2]["count"]; },
-                               "count", {by_id, by_id}, true, nullptr), "count empty filters");
+                               "count", {by_id, by_id}, true, nullptr, ""), "count empty filters");
   _ok(count == 0, "count empty union");
   filter_t search;
   search.search = "alpha beta";
   ids.clear();
-  _ok(storage_ctx.send_records(sender, "search", {search}, false, nullptr), "query multiple search words");
+  _ok(storage_ctx.send_records(sender, "search", {search}, false, nullptr, ""), "query multiple search words");
   _ok(ids == std::vector<std::string>({first.id}), "search words match independently like live delivery");
   storage_ctx.deinit();
 }
@@ -383,7 +383,7 @@ static void test_zero_time_filters() {
   auto query = [&](filter_t filter, std::vector<int> expected) {
     std::vector<int> timestamps;
     _ok(storage_ctx.send_records([&](const nlohmann::json& r) { timestamps.push_back(r[2]["created_at"]); },
-                                 "epoch", {filter}, false, nullptr), "query epoch boundary");
+                                 "epoch", {filter}, false, nullptr, ""), "query epoch boundary");
     _ok(timestamps == expected, "explicit epoch boundary is not an absent filter");
   };
   filter_t filter;
@@ -407,11 +407,11 @@ static void test_match_nothing_filters() {
   auto query = [&](std::vector<filter_t> filters, int expected) {
     int rows = 0;
     _ok(storage_ctx.send_records([&](const nlohmann::json&) { rows++; },
-                                 "empty-list", filters, false, nullptr), "query empty-list filter");
+                                 "empty-list", filters, false, nullptr, ""), "query empty-list filter");
     _ok(rows == expected, "an empty filter list matches no event");
     int count = -1;
     _ok(storage_ctx.send_records([&](const nlohmann::json& r) { count = r[2]["count"]; },
-                                 "empty-list-count", filters, true, nullptr), "count empty-list filter");
+                                 "empty-list-count", filters, true, nullptr, ""), "count empty-list filter");
     _ok(count == expected, "count treats an empty filter list the same way");
   };
   query({none}, 0);
@@ -434,11 +434,11 @@ static void test_tag_filter_matching() {
     filter.tags = std::move(tags);
     std::vector<std::string> ids;
     _ok(storage_ctx.send_records([&](const nlohmann::json& r) { ids.push_back(r[2]["id"]); },
-                                 "tag-query", {filter}, false, nullptr), "query tag filter");
+                                 "tag-query", {filter}, false, nullptr, ""), "query tag filter");
     _ok(ids == expected, "tag filters match exact key/value pairs with AND across keys");
     int count = -1;
     _ok(storage_ctx.send_records([&](const nlohmann::json& r) { count = r[2]["count"]; },
-                                 "tag-count", {filter}, true, nullptr), "count tag filter");
+                                 "tag-count", {filter}, true, nullptr, ""), "count tag filter");
     _ok(count == static_cast<int>(expected.size()), "count uses the same tag conditions");
   };
   query({{"t", "one"}}, {"tag-one", "tag-extra"});
@@ -446,6 +446,91 @@ static void test_tag_filter_matching() {
   query({{"t", "one", "ONE"}}, {"tag-wrong-case", "tag-one", "tag-extra"});
   query({{"T", "one"}}, {});
   query({{"t", "a_%\\b\""}}, {"tag-literal"});
+  storage_ctx.deinit();
+}
+
+static void test_gift_wrap_privacy() {
+  auto storage_ctx = init_test_storage();
+  auto pub_note = make_event("public-1", "author-1", 1700000100, 1, {}, "hello");
+  auto wrap_a = make_event("wrap-a", "ephemeral-1", 1700000200, 1059,
+                           {{"p", "recipient-a"}}, "ciphertext-a");
+  auto wrap_b = make_event("wrap-b", "ephemeral-2", 1700000300, 1059,
+                           {{"p", "recipient-b"}}, "ciphertext-b");
+  _ok(storage_ctx.insert_record(pub_note), "insert public note");
+  _ok(storage_ctx.insert_record(wrap_a), "insert gift wrap for A");
+  _ok(storage_ctx.insert_record(wrap_b), "insert gift wrap for B");
+
+  // Unauthenticated client must not see gift wraps in REQ, has_more, or COUNT.
+  {
+    std::vector<std::string> ids;
+    bool has_more = true;
+    filter_t all;
+    all.limit = 1;
+    _ok(storage_ctx.send_records(
+            [&](const nlohmann::json& r) { ids.push_back(r[2]["id"]); },
+            "gw-unauth-all", {all}, false, &has_more, ""),
+        "unauth REQ all succeeds");
+    _ok(ids == std::vector<std::string>({"public-1"}),
+        "unauth REQ returns public note without losing limit slots to gift wraps");
+    _ok(!has_more, "unauth REQ has_more does not leak hidden gift wraps");
+
+    ids.clear();
+    has_more = true;
+    filter_t only_gw;
+    only_gw.kinds = {1059};
+    only_gw.limit = 0;
+    _ok(storage_ctx.send_records(
+            [&](const nlohmann::json& r) { ids.push_back(r[2]["id"]); },
+            "gw-unauth-probe", {only_gw}, false, &has_more, ""),
+        "unauth REQ kind 1059 probe succeeds");
+    _ok(ids.empty(), "unauth REQ kind 1059 returns no events");
+    _ok(!has_more, "unauth REQ limit 0 does not leak gift wrap existence via EOSE");
+
+    int count = -1;
+    _ok(storage_ctx.send_records(
+            [&](const nlohmann::json& r) { count = r[2]["count"]; },
+            "gw-unauth-count", {only_gw}, true, nullptr, ""),
+        "unauth COUNT kind 1059 succeeds");
+    _ok(count == 0, "unauth COUNT excludes gift wraps");
+
+    _ok(storage_ctx.send_records(
+            [&](const nlohmann::json& r) { count = r[2]["count"]; },
+            "gw-unauth-count-all", {all}, true, nullptr, ""),
+        "unauth COUNT all succeeds");
+    _ok(count == 1, "unauth COUNT all counts only public events");
+  }
+
+  // Authenticated recipient A sees only their own gift wrap.
+  {
+    std::vector<std::string> ids;
+    bool has_more = true;
+    filter_t only_gw;
+    only_gw.kinds = {1059};
+    _ok(storage_ctx.send_records(
+            [&](const nlohmann::json& r) { ids.push_back(r[2]["id"]); },
+            "gw-auth-a", {only_gw}, false, &has_more, "recipient-a"),
+        "auth REQ kind 1059 succeeds");
+    _ok(ids == std::vector<std::string>({"wrap-a"}),
+        "auth REQ returns only gift wraps addressed to the authenticated pubkey");
+    _ok(!has_more, "auth REQ has_more ignores other recipients' gift wraps");
+
+    int count = -1;
+    _ok(storage_ctx.send_records(
+            [&](const nlohmann::json& r) { count = r[2]["count"]; },
+            "gw-auth-a-count", {only_gw}, true, nullptr, "recipient-a"),
+        "auth COUNT kind 1059 succeeds");
+    _ok(count == 1, "auth COUNT counts only recipient's own gift wraps");
+
+    filter_t probe_b;
+    probe_b.kinds = {1059};
+    probe_b.tags = {{"p", "recipient-b"}};
+    _ok(storage_ctx.send_records(
+            [&](const nlohmann::json& r) { count = r[2]["count"]; },
+            "gw-auth-a-probe-b", {probe_b}, true, nullptr, "recipient-a"),
+        "auth COUNT for another recipient succeeds");
+    _ok(count == 0, "auth COUNT cannot probe another recipient's gift wraps");
+  }
+
   storage_ctx.deinit();
 }
 
@@ -699,6 +784,7 @@ int main() {
   subtest("test_match_nothing_filters", test_match_nothing_filters);
   subtest("test_tag_filter_matching", test_tag_filter_matching);
   subtest("test_send_records_filters", test_send_records_filters);
+  subtest("test_gift_wrap_privacy", test_gift_wrap_privacy);
   subtest("test_delete_record_by_id_and_kind_and_ptag",
           test_delete_record_by_id_and_kind_and_ptag);
   subtest("test_deletion_tag_matching", test_deletion_tag_matching);

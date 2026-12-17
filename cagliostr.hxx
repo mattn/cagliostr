@@ -53,7 +53,7 @@ using storage_context_t = struct storage_context_t {
   int (*delete_all_events_by_pubkey)(const std::string &, std::time_t);
   bool (*send_records)(std::function<void(const nlohmann::json &)>,
                        const std::string &, const std::vector<filter_t> &, bool,
-                       bool *);
+                       bool *, const std::string &);
 };
 
 void storage_context_init_sqlite3(storage_context_t &);
@@ -139,6 +139,18 @@ inline bool created_at_within_limits(std::time_t created_at, std::time_t now,
     return false;
   }
   return true;
+}
+
+inline bool filter_may_match_gift_wrap(const filter_t &filter) {
+  if (filter.kinds.empty()) {
+    return true;
+  }
+  for (int kind : filter.kinds) {
+    if (kind == 1059 || kind == 21059) {
+      return true;
+    }
+  }
+  return false;
 }
 
 inline bool has_expired_tags(const std::vector<std::vector<std::string>> &tags,

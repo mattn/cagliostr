@@ -154,7 +154,7 @@ static std::string make_placeholders(size_t n, int &pno) {
 static bool send_records(std::function<void(const nlohmann::json &)> sender,
                          const std::string &sub,
                          const std::vector<filter_t> &filters, bool do_count,
-                         bool *has_more) {
+                         bool *has_more, const std::string &auth_pubkey) {
   if (!ensure_connection()) {
     return false;
   }
@@ -188,6 +188,17 @@ static bool send_records(std::function<void(const nlohmann::json &)> sender,
     std::vector<std::string> conditions;
     if (filter.match_nothing) {
       conditions.push_back("1=0");
+    } else if (filter_may_match_gift_wrap(filter)) {
+      if (auth_pubkey.empty()) {
+        conditions.push_back("kind NOT IN (1059, 21059)");
+      } else {
+        params.append(auth_pubkey);
+        auto auth_param = "$" + std::to_string(++pno);
+        conditions.push_back(
+            "(kind NOT IN (1059, 21059) OR (tagvalues && ARRAY[" + auth_param +
+            "] AND EXISTS (SELECT 1 FROM jsonb_array_elements(event.tags) AS tag "
+            "WHERE tag->>0 = 'p' AND tag->>1 = " + auth_param + ")))");
+      }
     }
     if (!filter.ids.empty()) {
       if (filter.ids.size() == 1) {

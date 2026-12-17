@@ -106,7 +106,7 @@ static bool insert_record(const event_t &ev) {
 static bool send_records(std::function<void(const nlohmann::json &)> sender,
                          const std::string &sub,
                          const std::vector<filter_t> &filters, bool do_count,
-                         bool *has_more) {
+                         bool *has_more, const std::string &auth_pubkey) {
   int64_t count = 0;
   std::unordered_set<std::string> sent_ids;
   std::vector<std::string> count_conditions;
@@ -130,6 +130,17 @@ static bool send_records(std::function<void(const nlohmann::json &)> sender,
     std::vector<std::string> conditions;
     if (filter.match_nothing) {
       conditions.push_back("1=0");
+    } else if (filter_may_match_gift_wrap(filter)) {
+      if (auth_pubkey.empty()) {
+        conditions.push_back("kind NOT IN (1059, 21059)");
+      } else {
+        params.push_back({.t = PARAM_TYPE_STRING, .s = auth_pubkey});
+        conditions.push_back(
+            "(kind NOT IN (1059, 21059) OR EXISTS ("
+            "SELECT 1 FROM json_each(event.tags) AS tag "
+            "WHERE json_extract(tag.value, '$[0]') = 'p' "
+            "AND json_extract(tag.value, '$[1]') = ?))");
+      }
     }
     if (!filter.ids.empty()) {
       if (filter.ids.size() == 1) {
