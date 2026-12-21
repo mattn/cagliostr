@@ -66,7 +66,7 @@ static auto nip11 = nlohmann::json{
     {"version", VERSION},
     {"limitation", nlohmann::json{{"max_message_length", 1024 * 1024 * 5},
                                   {"max_subscriptions", 20},
-                                  {"max_filters", 10},
+                                  {"max_filters", 32},
                                   {"max_limit", 500},
                                   {"max_subid_length", 100},
                                   {"max_event_tags", 100},
