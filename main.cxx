@@ -54,7 +54,7 @@ static std::time_t created_at_upper_limit = 900;
 static storage_context_t storage_ctx;
 
 static auto nip11 = nlohmann::json{
-    {"name", "cagliostr"},
+    {"name", "Cagliostr"},
     {"description", "Nostr relay written in C++"},
     {"pubkey",
      "2c7cc62a697ea3a7826521f3fd34f0cb273693cbe5e9310f35449f43622a5cdc"},
